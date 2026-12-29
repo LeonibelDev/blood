@@ -1,0 +1,223 @@
+/// Vulkan submission and WSI lifetime checks. The headless surface case also runs on Mesa lavapipe.
+namespace gpu_runtime
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan failed replay leaves image layouts unchanged" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    provide { std.Unsafe } {
+        provide { VkSys } {
+            let issuer = gpu.Issuer.mint()
+            let store = vk_store_new(issuer)
+            defer store.release_mutex()
+            defer vk_store_shutdown(store)
+            let available = store.with_mutex { mut st => st.available }
+            if !available {
+                assert !required
+                return
+            }
+            let tex = vk_op_create_texture(store, issuer, gpu.TextureDesc {
+                width: 8u32, height: 8u32, format: .Rgba8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            })?
+            defer vk_op_destroy_texture(store, issuer, move tex)
+            let .Some(raw) = gpu.peek_texture(issuer, tex) else { fail gpu.Error.InvalidHandle }
+            let group = vk_op_build_bind_group(store, issuer, vk_op_begin_bind_group(store, issuer)?)?
+            defer vk_op_destroy_bind_group(store, issuer, move group)
+            let enc = vk_op_begin_encoder(store, issuer)?
+            let draw = vk_op_begin_render(store, issuer, move enc, tex, .Clear, .Store, gpu.ClearColor {})?
+            let pass = vk_op_begin_compute(store, issuer, vk_op_end_render(store, issuer, move draw)?)?
+            // A set without a pipeline fails replay after the attachment's layout transition.
+            let recorded = try vk_op_set_compute_bind_group(store, issuer, mut pass, 0u32, group)
+            let cmd = vk_op_finish(store, issuer, vk_op_end_compute(store, issuer, move pass)?)?
+            let submitted = try vk_op_submit(store, issuer, move cmd)
+            assert recorded.is_ok()
+            assert submitted is .Err(.SubmitFailed)
+            let layout = store.with_mutex { mut st => st.resources[raw - 1u64].current_layout }
+            assert layout == VK_IMAGE_LAYOUT_UNDEFINED
+            let retry = vk_op_begin_encoder(store, issuer)?
+            let ok = vk_op_begin_render(store, issuer, move retry, tex, .Clear, .Store, gpu.ClearColor {})?
+            let ready = vk_op_finish(store, issuer, vk_op_end_render(store, issuer, move ok)?)?
+            let fence = vk_op_submit(store, issuer, move ready)?
+            vk_op_wait_fence(store, issuer, fence)?
+            let committed = store.with_mutex { mut st => st.resources[raw - 1u64].current_layout }
+            assert committed == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan surface creation rejects null handles and unsupported platforms" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let vk_ok = provide { std.Unsafe } {
+        provide { gpu_runtime.VkSys } {
+            gpu_runtime.is_vulkan_available()
+        }
+    }
+    if !vk_ok {
+        if required { assert false }
+        return
+    }
+    let cfg = gpu.SurfaceConfig {
+        width: 8u32, height: 8u32, format: .Bgra8Unorm,
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+    }
+    provide { std.Unsafe } {
+        provide { gpu_runtime.Vulkan } {
+            let wayland = try {
+                let s = gpu.Swapchain.create_surface(.Wayland { display: 0u64, surface: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert wayland
+            let xcb = try {
+                let s = gpu.Swapchain.create_surface(.Xcb { connection: 0u64, window: 0u32 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert xcb
+            let win32_null = try {
+                let s = gpu.Swapchain.create_surface(.Win32 { hwnd: 0u64, hinstance: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .InvalidHandle }
+            assert win32_null
+            let win32_linux = try {
+                let s = gpu.Swapchain.create_surface(.Win32 { hwnd: 1u64, hinstance: 0u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .Unsupported }
+            assert win32_linux
+            let metal = try {
+                let s = gpu.Swapchain.create_surface(.MetalLayer { ptr: 1u64 }, cfg)?
+                gpu.Swapchain.destroy_surface(move s)
+                false
+            } catch { e => e is .Unsupported }
+            assert metal
+        }
+    }
+}
+
+priv extern service HeadlessSurface {
+    @indirect priv fn create(fp: u64, instance: u64, @ptr info: [u64], allocator: u64, mut surface: u64) -> i32
+}
+
+priv fn create_headless_surface(
+    store: Shared<Mutex<VulkanState>>, issuer: gpu.Issuer, config: gpu.SurfaceConfig,
+) -> gpu.Surface needs { VkSys, HeadlessSurface } fails { gpu.Error } {
+    let surface = store.with_mutex { mut st =>
+        let fp = vk_instance_lookup(st.api.get_instance_proc_addr, st.instance, c"vkCreateHeadlessSurfaceEXT")
+        if fp == 0u64 { fail .Unsupported }
+        // VkHeadlessSurfaceCreateInfoEXT: sType + padding, null pNext, flags + padding.
+        let info = [1000256000u64, 0u64, 0u64]
+        let raw = 0u64
+        if HeadlessSurface.create(fp, st.instance, info, 0u64, mut raw) != VK_SUCCESS { fail .SurfaceLost }
+        raw
+    }
+    errdefer store.with_mutex { mut st =>
+        VkSys.destroy_surface_khr(st.api.destroy_surface_khr, st.instance, surface, 0u64)
+    }
+    vk_op_create_surface(store, issuer, .VulkanSurface { handle: surface }, config)?
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "Vulkan headless surface preserves acquisitions and swapchain lifetimes" {
+    let required = provide { std.sys.SystemEnv } {
+        conformance_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    provide { std.Unsafe } {
+        provide { VkSys, HeadlessSurface } {
+            let issuer = gpu.Issuer.mint()
+            let extensions = [c"VK_KHR_surface".as_ptr(), c"VK_EXT_headless_surface".as_ptr()]
+            let st = vk_blank_state(issuer)
+            let available = vk_try_init(mut st, extensions)
+            let supported = st.has_swapchain
+            let store = Shared.new_mutex(move st)
+            defer store.release_mutex()
+            defer vk_store_shutdown(store)
+            assert available || !required
+            // Without VK_EXT_headless_surface, initialization falls back to an offscreen device.
+            if !available || !supported { return }
+            let cfg = gpu.SurfaceConfig {
+                width: 8u32, height: 8u32, format: .Bgra8Unorm,
+                usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT),
+            }
+            let a = create_headless_surface(store, issuer, cfg)?
+            defer vk_op_destroy_surface(store, issuer, move a)
+            let b = create_headless_surface(store, issuer, cfg)?
+            defer vk_op_destroy_surface(store, issuer, move b)
+            let formats = store.with_mutex { mut state =>
+                vk_surface_values(state, state.surfaces[0].surface, state.api.get_physical_device_surface_formats_khr, 2u64)?
+            }
+            if !formats.contains(VK_FORMAT_R32_UINT) {
+                let bad = cfg
+                bad.format = .R32Uint
+                assert (try vk_op_configure_surface(store, issuer, mut a, bad)) is .Err(.Unsupported)
+            }
+            let first = vk_op_acquire_texture(store, issuer, mut a)?
+            let busy = try vk_op_configure_surface(store, issuer, mut a, cfg)
+            let wrong = try vk_op_present_texture(store, issuer, mut b, move first)
+            assert busy is .Err(.InvalidUsage)
+            assert wrong is .Err(.InvalidUsage)
+            let count = store.with_mutex { mut state => state.surfaces[0].images.len() }
+            for i in 0..count + 1u64 {
+                let next = vk_op_acquire_texture(store, issuer, mut a)?
+                vk_op_destroy_texture(store, issuer, move next)
+            }
+            let again = vk_op_acquire_texture(store, issuer, mut a)?
+            vk_op_present_texture(store, issuer, mut a, move again)?
+
+            let wide = cfg
+            wide.width = 65536u32
+            vk_op_configure_surface(store, issuer, mut a, wide)?
+            let resized = vk_op_acquire_texture(store, issuer, mut a)?
+            let width = resized.width()
+            vk_op_present_texture(store, issuer, mut a, move resized)?
+            let caps = store.with_mutex { mut state =>
+                let limits = [0u32; 16]
+                let rc = VkSys.get_physical_device_surface_capabilities_khr(
+                    state.api.get_physical_device_surface_capabilities_khr, state.physical, state.surfaces[0].surface, mut limits,
+                )
+                assert rc == VK_SUCCESS
+                limits
+            }
+            assert width >= caps[4] && width <= caps[6]
+            if caps[2] != std.u32.MAX { assert width == caps[2] }
+
+            let surface = create_headless_surface(store, issuer, cfg)?
+            let old = vk_op_acquire_texture(store, issuer, mut surface) catch { e => {
+                vk_op_destroy_surface(store, issuer, move surface)
+                fail e
+            } }
+            vk_op_destroy_surface(store, issuer, move surface)
+            let fresh = vk_op_acquire_texture(store, issuer, mut b) catch { e => {
+                vk_op_destroy_texture(store, issuer, move old)
+                fail e
+            } }
+            vk_op_destroy_texture(store, issuer, move old)
+            vk_op_present_texture(store, issuer, mut b, move fresh)?
+
+            // Closing a surface cannot release image views still used by a submitted clear.
+            let pending = create_headless_surface(store, issuer, cfg)?
+            let handle = gpu.peek_surface(issuer, pending) ?? 0u64
+            let fence = {
+                defer vk_op_destroy_surface(store, issuer, move pending)
+                let target = vk_op_acquire_texture(store, issuer, mut pending)?
+                defer vk_op_destroy_texture(store, issuer, move target)
+                let enc = vk_op_begin_encoder(store, issuer)?
+                let pass = vk_op_begin_render(store, issuer, move enc, target, .Clear, .Store, gpu.ClearColor {})?
+                let cmd = vk_op_finish(store, issuer, vk_op_end_render(store, issuer, move pass)?)?
+                vk_op_submit(store, issuer, move cmd)?
+            }
+            vk_op_wait_fence(store, issuer, fence)?
+            let released = store.with_mutex { mut state => state.surfaces[handle - 1u64].surface == 0u64 }
+            assert released
+        }
+    }
+}
