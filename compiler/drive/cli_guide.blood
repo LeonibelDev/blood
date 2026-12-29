@@ -151,13 +151,74 @@ pub fn guide_std_text() -> str {
     ], "\n")
 }
 
-priv fn guide_rendered_text(move text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+priv fn guide_rendered_with_doc(
+    move text: str,
+    fmt: blood.diag.RenderFormat,
+    format_doc: (str) -> str,
+) -> blood.diag.Rendered {
     let doc: Option<blood.diag.HumanDoc> = if fmt is blood.diag.RenderFormat.Tty {
-        Option.Some(blood.diag.HumanDoc.Guide { text: text.clone() })
+        Option.Some(blood.diag.HumanDoc.Guide { text: format_doc(text) })
     } else {
         Option.None
     }
     blood.diag.Rendered { text, code: 0u8, doc }
+}
+
+priv fn guide_rendered_text(move text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    guide_rendered_with_doc(move text, fmt, |s| s.clone())
+}
+
+priv fn guide_is_section_heading(line: str) -> bool {
+    !line.starts_with(" ") && line.ends_with(":")
+}
+
+/// Format `guide_text()` as Markdown for `HumanDoc.Guide` so TTY rendering highlights headings
+/// and the embedded Blood snippets (`GUIDE_PKG_MANIFEST`, `GUIDE_PKG_SOURCE`, and `GUIDE_HOST_CLI`)
+/// without changing `guide_text()` or plain/JSON output.
+priv fn guide_overview_doc_text(text: str) -> str {
+    let lines = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity(lines.len() + 6u64)
+    let in_code = false
+    let fence_open = false
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if i == 0u64 {
+            out.push("# $line")
+            continue
+        }
+        if line.len() == 0u64 {
+            if fence_open {
+                out.push("```")
+                fence_open = false
+            }
+            in_code = false
+            if i + 1u64 < lines.len() { out.push("") }
+            continue
+        }
+        if guide_is_section_heading(line) {
+            if fence_open {
+                out.push("```")
+                fence_open = false
+            }
+            out.push("## $line")
+            in_code = line == "package.blood:" || line == "src/app.blood:"
+            continue
+        }
+        if in_code {
+            if !fence_open {
+                out.push("```blood")
+                fence_open = true
+            }
+            out.push(line.clone())
+        } else if line == GUIDE_HOST_CLI {
+            out.push("```blood\n$line\n```")
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if fence_open { out.push("```") }
+    out.push("")
+    std.text.join(out, "\n")
 }
 
 /// Format `guide_std_text()` as Markdown for `HumanDoc.Guide` so TTY rendering highlights
@@ -172,7 +233,7 @@ priv fn guide_std_doc_text(text: str) -> str {
         if line.len() == 0u64 { continue }
         if i == 0u64 {
             out.push("# $line")
-        } else if !line.starts_with(" ") && line.ends_with(":") {
+        } else if guide_is_section_heading(line) {
             out.push("## $line")
         } else {
             out.push("```blood\n$line\n```")
@@ -454,19 +515,14 @@ pub fn exec_guide(topic: str, fmt: blood.diag.RenderFormat) -> blood.diag.Render
             let verbs = live_verbs()
             return blood.diag.Rendered.json(GuideJson { verbs, std_roots: GUIDE_STD_ROOTS, text }, 0u8)
         }
-        return guide_rendered_text(move text, fmt)
+        return guide_rendered_with_doc(move text, fmt, guide_overview_doc_text)
     }
     if topic == "std" {
         let text = guide_std_text()
         if fmt is blood.diag.RenderFormat.Json {
             return blood.diag.Rendered.json(GuideStdJson { topic: "std", text }, 0u8)
         }
-        let doc: Option<blood.diag.HumanDoc> = if fmt is blood.diag.RenderFormat.Tty {
-            Option.Some(blood.diag.HumanDoc.Guide { text: guide_std_doc_text(text) })
-        } else {
-            Option.None
-        }
-        return blood.diag.Rendered { text, code: 0u8, doc }
+        return guide_rendered_with_doc(move text, fmt, guide_std_doc_text)
     }
     let exe = blood.drive_core.self_image_path()
     provide { std.sys.SystemFs } { exec_guide_with(topic, fmt, exe, .Some(".")) }
