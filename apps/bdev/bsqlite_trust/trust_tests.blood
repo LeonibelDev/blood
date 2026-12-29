@@ -334,14 +334,28 @@ test "bsqlite-trust fetch-oracle stubbed download, digest check, and skip-rebuil
             // 3. Valid download records expected curl flags and builds once.
             assert bsqlite_trust_dispatch(["fetch-oracle", "--repo", repo.clone()]) == 0u8
             let argv_lines = bench_lines(std.sys.Fs.read_text(curl_argv)?)
-            assert argv_lines[0u64] == "-q"
-            assert argv_lines[1u64] == "--proto"
-            assert argv_lines[2u64] == "=https"
-            assert argv_lines[3u64] == "--proto-redir"
-            assert argv_lines[4u64] == "=https"
-            assert argv_lines[5u64] == "--tlsv1.2"
-            assert argv_lines[argv_lines.len() - 2u64] == "--"
-            assert argv_lines[argv_lines.len() - 1u64] == "https://sqlite.org/2026/${amalg}.zip"
+            assert argv_lines.len() == 21u64
+            let captured_part: str = argv_lines[18u64].clone()
+            let dl_phys: str = std.sys.Fs.resolve(dl_dir)?
+            assert captured_part.starts_with("$dl_phys/")
+            assert captured_part.ends_with("/${amalg}.zip")
+            assert captured_part != std.path.join(dl_phys, "${amalg}.zip")
+            let expected_argv: Vec<str> = [
+                "-q",
+                "--proto", "=https",
+                "--proto-redir", "=https",
+                "--tlsv1.2",
+                "--max-redirs", "5",
+                "--connect-timeout", "30",
+                "--max-time", "600",
+                "-fsSLg",
+                "--retry", "3",
+                "--retry-delay", "2",
+                "-o", captured_part,
+                "--",
+                "https://sqlite.org/2026/${amalg}.zip",
+            ]
+            assert argv_lines == expected_argv
             assert bsqlite_trust_test_count_lines(curl_log)? == 2u64
             assert bsqlite_trust_test_count_lines(ar_log)? == 1u64
             assert std.sys.Fs.list(dl_dir)?.len() == 1u64
