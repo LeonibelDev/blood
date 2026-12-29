@@ -156,13 +156,17 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
 extern uint64_t blood_android_reader(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
 extern uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) __attribute__((weak));
 
+static uint64_t view_read_snapshot(uint64_t handle, uint8_t *out, uint64_t cap) {
+    return blood_android_snapshot(handle, out, (size_t)cap);
+}
+
 static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t, uint8_t *, uint64_t)) {
     if (!read) return NULL;
     BloodAndroidHost *s = blood_android_host_from_token(token);
     if (!s) return NULL;
     uint64_t size = read(s->handle, NULL, 0);
     view_check_trap();
-    if (!size || size > (read == blood_android_snapshot ? BLOOD_ANDROID_MAX_SNAPSHOT_BYTES : INT32_MAX)) return NULL;
+    if (!size || size > (read == view_read_snapshot ? BLOOD_ANDROID_MAX_SNAPSHOT_BYTES : INT32_MAX)) return NULL;
     uint8_t *data = malloc(size);
     if (!data) return NULL;
     jbyteArray state = NULL;
@@ -241,7 +245,7 @@ static jbyteArray view_take_announcements(JNIEnv *env, jclass cls, jlong token) 
 
 static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
     (void)cls;
-    return view_bytes(env, token, blood_android_snapshot);
+    return view_bytes(env, token, view_read_snapshot);
 }
 
 static jbyteArray view_reader(JNIEnv *env, jclass cls, jlong token) {

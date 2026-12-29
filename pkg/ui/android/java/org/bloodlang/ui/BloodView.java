@@ -77,7 +77,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private volatile byte[] restored;
     // One gate per Surface. Only the render thread starts GPU work.
     private static final int LIVE = 0, BUSY = 1;
-    private boolean[] surfaceLive;
+    private volatile boolean[] surfaceLive;
     private volatile float density;
     private volatile boolean visible, ready;
     private volatile boolean reduced;
@@ -133,6 +133,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     // Only accessed by the render thread, including during save and detach.
     private long token;
     private boolean configured, dragging;
+    private boolean[] configuredLive;
 
     public enum Blending { LINEAR, SRGB }
     public enum SurfaceMode { OPAQUE, TRANSLUCENT }
@@ -526,6 +527,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             } finally {
                 finishGpuWork(live);
             }
+            configuredLive = configured ? live : null;
             if (!configured) {
                 post(() -> { if (worker == owner) ready = false; });
                 return;
@@ -575,6 +577,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             cancelReaderFlush(owner);
             window(token, null, 0, 0, 0);
             configured = false;
+            configuredLive = null;
         });
     }
 
@@ -625,6 +628,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             snapshot();
             if (token != 0) close(token);
             token = 0;
+            configured = false;
+            configuredLive = null;
             requestedBack = 0;
             main.post(() -> {
                 // A quick reattach queues open behind close on this same thread.
@@ -1270,13 +1275,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private int callEvent(Handler owner, int kind, int mods, int a, int b, long ns,
             byte[] text, boolean[] surface) {
-        boolean a11y = reader.enabled && worker == owner;
+        final boolean[] live = surface != null ? surface : configuredLive;
+        boolean a11y = reader.enabled && worker == owner && visible && ready && configured
+                && live != null && surfaceLive == live;
         int flags = event(token, kind, mods, a, b, ns, text, surface, reduced, a11y);
         if (a11y) {
             byte[] packed = takeAnnouncements(token);
             if (packed != null && packed.length > 0) {
                 main.post(() -> {
-                    if (worker == owner) reader.announceBatch(packed);
+                    if (worker == owner && visible && ready && surfaceLive == live) {
+                        reader.announceBatch(packed);
+                    }
                 });
             }
         }

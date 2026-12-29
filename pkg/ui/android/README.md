@@ -235,7 +235,7 @@ normal system style for NULL. The host owns the reference across surface changes
 
 An Android `NativeActivity` APK loads one shared library. Compile the C host into the same `cdylib` as the Blood app. `ui.android` calls the `ui.WindowHost` functions implemented by `native_activity.c`, so linking the host separately fails with undefined `blood_ui_*` symbols.
 
-Manifest native paths cannot leave the app package. Copy `pkg/ui/android/AndroidApp.h` and `pkg/ui/android/host/` into an `android/` directory, copy `pkg/ui/ui_host_abi.h`, `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_clips.h`, and `pkg/ui/ui_icons.h` into the package root, and copy `pkg/ui/mac/ui_types.h` into `mac/`:
+Manifest native paths cannot leave the app package. Copy `pkg/ui/android/AndroidApp.h` and `pkg/ui/android/host/` into an `android/` directory, copy `pkg/ui/ui_host_abi.h`, `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_clips.h`, `pkg/ui/ui_icons.h`, and `pkg/ui/ui_ime.h` into the package root, and copy `pkg/ui/mac/ui_types.h` into `mac/`:
 
 ```text
 myapp/
@@ -245,6 +245,7 @@ myapp/
 ├── ui_host_abi_gen.h
 ├── ui_clips.h
 ├── ui_icons.h
+├── ui_ime.h
 ├── mac/
 │   └── ui_types.h
 └── android/

@@ -33,18 +33,30 @@ typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jintArray;
 typedef jobject jfloatArray;
+typedef jobject jbyteArray;
+typedef jobject jbooleanArray;
+typedef int8_t jbyte;
 typedef int32_t jint;
+typedef int64_t jlong;
 typedef int32_t jsize;
 typedef uint16_t jchar;
 typedef float jfloat;
 typedef uint8_t jboolean;
 typedef struct _jmethodID *jmethodID;
 typedef struct _jfieldID *jfieldID;
+typedef struct {
+    const char *name;
+    const char *signature;
+    void *fnPtr;
+} JNINativeMethod;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
 #define JNI_FALSE 0u
+#define JNI_TRUE 1u
 #define JNI_OK 0
+#define JNI_ERR (-1)
 #define JNI_EDETACHED (-2)
+#define JNI_ABORT 2
 #define JNI_VERSION_1_6 0x00010006
 
 struct JNIInvokeInterface_ {
@@ -81,6 +93,20 @@ struct JNINativeInterface_ {
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
     jfloatArray (*NewFloatArray)(JNIEnv *, jsize);
     void (*GetFloatArrayRegion)(JNIEnv *, jfloatArray, jsize, jsize, jfloat *);
+    jobject (*NewLocalRef)(JNIEnv *, jobject);
+    jclass (*GetObjectClass)(JNIEnv *, jobject);
+    jstring (*NewStringUTF)(JNIEnv *, const char *);
+    jboolean (*CallBooleanMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jsize (*GetArrayLength)(JNIEnv *, jobject);
+    jbyte *(*GetByteArrayElements)(JNIEnv *, jbyteArray, jboolean *);
+    void (*ReleaseByteArrayElements)(JNIEnv *, jbyteArray, jbyte *, jint);
+    jbyteArray (*NewByteArray)(JNIEnv *, jsize);
+    void (*SetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, const jbyte *);
+    void (*GetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, jboolean *);
+    void (*SetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, const jboolean *);
+    jint (*MonitorEnter)(JNIEnv *, jobject);
+    jint (*MonitorExit)(JNIEnv *, jobject);
+    jint (*RegisterNatives)(JNIEnv *, jclass, const JNINativeMethod *, jint);
 };
 
 #include "text_android.h"
@@ -1889,6 +1915,327 @@ static int run_a11y_announce_tests(void) {
     return 0;
 }
 
+// Host regression probe for the exported blood_ui_a11y_announce symbol and
+// BloodView JNI registration/delivery in native_activity.c + view_jni.inc.
+#define BLOOD_ANDROID_VIEW
+#include "native_activity.c"
+
+// Minimal NDK, Vulkan, and Blood app stubs required to link native_activity.c.
+AChoreographer *AChoreographer_getInstance(void) { return NULL; }
+void AChoreographer_postFrameCallback(AChoreographer *, AChoreographer_frameCallback, void *) {}
+AConfiguration *AConfiguration_new(void) { return NULL; }
+void AConfiguration_delete(AConfiguration *) {}
+void AConfiguration_fromAssetManager(AConfiguration *, struct AAssetManager *) {}
+int32_t AConfiguration_getDensity(AConfiguration *) { return ACONFIGURATION_DENSITY_DEFAULT; }
+int32_t AInputEvent_getType(const AInputEvent *) { return 0; }
+int32_t AInputQueue_getEvent(AInputQueue *, AInputEvent **) { return -1; }
+int32_t AInputQueue_preDispatchEvent(AInputQueue *, AInputEvent *) { return 0; }
+void AInputQueue_finishEvent(AInputQueue *, AInputEvent *, int) {}
+void AInputQueue_attachLooper(AInputQueue *, ALooper *, int, ALooper_callbackFunc, void *) {}
+void AInputQueue_detachLooper(AInputQueue *) {}
+int32_t AKeyEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getFlags(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getKeyCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getMetaState(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getScanCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getRepeatCount(const AInputEvent *) { return 0; }
+int64_t AKeyEvent_getEventTime(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getFlags(const AInputEvent *) { return 0; }
+size_t AMotionEvent_getPointerCount(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getPointerId(const AInputEvent *, size_t) { return 0; }
+float AMotionEvent_getX(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getY(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getAxisValue(const AInputEvent *, int32_t, size_t) { return 0.0f; }
+int64_t AMotionEvent_getEventTime(const AInputEvent *) { return 0; }
+int __android_log_print(int, const char *, const char *, ...) { return 0; }
+void __android_log_assert(const char *, const char *, const char *, ...) { abort(); }
+ALooper *ALooper_forThread(void) { return NULL; }
+void ANativeActivity_showSoftInput(ANativeActivity *, uint32_t) {}
+void ANativeActivity_hideSoftInput(ANativeActivity *, uint32_t) {}
+int32_t ANativeWindow_getWidth(ANativeWindow *) { return 0; }
+int32_t ANativeWindow_getHeight(ANativeWindow *) { return 0; }
+void ANativeWindow_acquire(ANativeWindow *) {}
+void ANativeWindow_release(ANativeWindow *) {}
+ANativeWindow *ANativeWindow_fromSurface(JNIEnv *, jobject) { return NULL; }
+
+static const BloodAndroidRendererOps g_a11y_probe_renderer_ops = { 0 };
+const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {
+    return &g_a11y_probe_renderer_ops;
+}
+BloodAndroidRenderer *blood_android_vulkan_create_view(
+    ANativeWindow *, uint32_t, uint32_t, float, bool, bool) {
+    return NULL;
+}
+uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *) { return 0uLL; }
+void blood_android_vulkan_set_jvm(JavaVM *) {}
+
+static uint32_t (*g_a11y_event_cb)(uint64_t handle, uint32_t kind) = NULL;
+static const uint64_t g_a11y_app_handle = 0x100000001uLL;
+static int g_a11y_close_calls = 0;
+static int g_a11y_cb_failures = 0;
+
+uint64_t blood_android_open(const uint8_t *, size_t) { return g_a11y_app_handle; }
+bool blood_android_close(uint64_t handle) {
+    if (handle == g_a11y_app_handle) g_a11y_close_calls++;
+    return true;
+}
+uint32_t blood_android_event(uint64_t handle, uint32_t kind, uint32_t, int32_t, int32_t,
+                             uint64_t, bool, const uint8_t *, size_t) {
+    return g_a11y_event_cb ? g_a11y_event_cb(handle, kind) : 0u;
+}
+uint64_t blood_android_snapshot(uint64_t, uint8_t *, size_t) { return 0uLL; }
+uint64_t blood_android_reader(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+int32_t blood_last_trap_code(void) { return 0; }
+const char *blood_last_trap_msg(void) { return ""; }
+
+typedef jlong (*A11yOpenFn)(JNIEnv *, jclass, jobject, jbyteArray, jboolean, jboolean);
+typedef void (*A11yCloseFn)(JNIEnv *, jclass, jlong);
+typedef jint (*A11yEventFn)(JNIEnv *, jclass, jlong, jint, jint, jint, jint, jlong,
+                            jbyteArray, jbooleanArray, jboolean, jboolean);
+typedef jbyteArray (*A11yTakeFn)(JNIEnv *, jclass, jlong);
+
+static struct {
+    bool exc;
+    int exc_clears;
+    int fail_new_array; // 0 = ok, 1 = throw + NULL, 2 = throw + non-NULL ref
+    bool fail_set_region;
+    int live_local;
+    int live_global;
+    uint8_t *bytes;
+    size_t len;
+    A11yOpenFn open_fn;
+    A11yCloseFn close_fn;
+    A11yEventFn event_fn;
+    A11yTakeFn take_fn;
+} g_a11y_jni;
+
+static FakeObject g_a11y_cls_tag;
+static FakeObject g_a11y_ctx_tag;
+static FakeObject g_a11y_arr_tag;
+
+static jboolean a11y_ExceptionCheck(JNIEnv *) { return g_a11y_jni.exc ? JNI_TRUE : JNI_FALSE; }
+static void a11y_ExceptionClear(JNIEnv *) {
+    g_a11y_jni.exc = false;
+    g_a11y_jni.exc_clears++;
+}
+static jobject a11y_NewGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global++;
+    return obj;
+}
+static void a11y_DeleteGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global--;
+}
+static void a11y_DeleteLocalRef(JNIEnv *, jobject obj) {
+    if (obj == &g_a11y_arr_tag) g_a11y_jni.live_local--;
+}
+static jclass a11y_FindClass(JNIEnv *, const char *name) {
+    return strcmp(name, "org/bloodlang/ui/BloodView") == 0 ? &g_a11y_cls_tag : NULL;
+}
+static jbyteArray a11y_NewByteArray(JNIEnv *, jsize len) {
+    if (g_a11y_jni.fail_new_array == 1) {
+        g_a11y_jni.exc = true;
+        return NULL;
+    }
+    if (g_a11y_jni.fail_new_array == 2) {
+        g_a11y_jni.exc = true;
+        g_a11y_jni.live_local++;
+        return &g_a11y_arr_tag;
+    }
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = calloc(1u, (size_t)len);
+    g_a11y_jni.len = (size_t)len;
+    if (!g_a11y_jni.bytes) return NULL;
+    g_a11y_jni.live_local++;
+    return &g_a11y_arr_tag;
+}
+static void a11y_SetByteArrayRegion(JNIEnv *, jbyteArray arr, jsize start, jsize len,
+                                    const jbyte *buf) {
+    if (g_a11y_jni.fail_set_region) {
+        g_a11y_jni.exc = true;
+        return;
+    }
+    if (arr != &g_a11y_arr_tag || start != 0 || (size_t)len != g_a11y_jni.len) {
+        g_a11y_cb_failures++;
+        return;
+    }
+    memcpy(g_a11y_jni.bytes, buf, (size_t)len);
+}
+static jint a11y_RegisterNatives(JNIEnv *, jclass cls, const JNINativeMethod *methods, jint n) {
+    if (cls != &g_a11y_cls_tag) return JNI_ERR;
+    for (jint i = 0; i < n; ++i) {
+        if (strcmp(methods[i].name, "open") == 0 &&
+            strcmp(methods[i].signature, "(Landroid/content/Context;[BZZ)J") == 0) {
+            g_a11y_jni.open_fn = (A11yOpenFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "close") == 0 &&
+                   strcmp(methods[i].signature, "(J)V") == 0) {
+            g_a11y_jni.close_fn = (A11yCloseFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "event") == 0 &&
+                   strcmp(methods[i].signature, "(JIIIIJ[B[ZZZ)I") == 0) {
+            g_a11y_jni.event_fn = (A11yEventFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "takeAnnouncements") == 0 &&
+                   strcmp(methods[i].signature, "(J)[B") == 0) {
+            g_a11y_jni.take_fn = (A11yTakeFn)methods[i].fnPtr;
+        }
+    }
+    return JNI_OK;
+}
+
+static const struct JNINativeInterface_ g_a11y_env_table = {
+    .ExceptionCheck = a11y_ExceptionCheck,
+    .ExceptionClear = a11y_ExceptionClear,
+    .DeleteLocalRef = a11y_DeleteLocalRef,
+    .DeleteGlobalRef = a11y_DeleteGlobalRef,
+    .NewGlobalRef = a11y_NewGlobalRef,
+    .FindClass = a11y_FindClass,
+    .NewByteArray = a11y_NewByteArray,
+    .SetByteArrayRegion = a11y_SetByteArrayRegion,
+    .RegisterNatives = a11y_RegisterNatives,
+};
+static JNIEnv g_a11y_env = &g_a11y_env_table;
+
+static jint a11y_GetEnv(JavaVM *, void **out_env, jint version) {
+    if (version != JNI_VERSION_1_6) return JNI_ERR;
+    *out_env = &g_a11y_env;
+    return JNI_OK;
+}
+static const struct JNIInvokeInterface_ g_a11y_vm_table = {
+    .GetEnv = a11y_GetEnv,
+};
+
+static uint64_t (*const g_a11y_announce_export)(
+    uint64_t, const uint8_t *, uint64_t, uint64_t) = blood_ui_a11y_announce;
+
+static uint32_t a11y_cb_expect_rejected(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Saved";
+    if (g_a11y_announce_export(handle, msg, 5u, 1u) != 0uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_batch(uint64_t handle, uint32_t) {
+    const uint8_t first[] = "Ok \xF0\x9F\x98\x80";
+    const uint8_t second[] = { 'a', 0x00u, 'b' };
+    const uint8_t bad_utf8[] = "\xED\xA0\x80";
+    if (g_a11y_announce_export(0uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle + 1uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, NULL, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, 0u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, 1u) != 0uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, bad_utf8, 3u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, sizeof(first) - 1u, 1u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, second, sizeof(second), 0u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_one(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Hi";
+    if (g_a11y_announce_export(handle, msg, 2u, 1u) != 1uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static int run_a11y_announce_host_tests(void) {
+    memset(&g_a11y_jni, 0, sizeof(g_a11y_jni));
+    g_a11y_close_calls = 0;
+    g_a11y_cb_failures = 0;
+    g_a11y_event_cb = NULL;
+
+    JavaVM vm = &g_a11y_vm_table;
+    CHECK(blood_android_register_view((uint64_t)(uintptr_t)&vm) == JNI_VERSION_1_6);
+    CHECK(g_a11y_jni.open_fn != NULL && g_a11y_jni.close_fn != NULL);
+    CHECK(g_a11y_jni.event_fn != NULL && g_a11y_jni.take_fn != NULL);
+
+    JNIEnv *env = &g_a11y_env;
+    jlong token = g_a11y_jni.open_fn(env, &g_a11y_cls_tag, &g_a11y_ctx_tag, NULL,
+                                     JNI_FALSE, JNI_FALSE);
+    CHECK(token != 0 && g_a11y_jni.live_global == 1);
+
+    // Rejected outside an active event.
+    const uint8_t hi[] = "Hi";
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Rejected while accessibility is disabled (or gated off by BloodView).
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 1, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Enabled event queues valid UTF-8 in FIFO order, rejects invalid calls, and drains once.
+    g_a11y_event_cb = a11y_cb_enqueue_batch;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 2, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+
+    jbyteArray packed = g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token);
+    const uint8_t expected[] = {
+        1u, 7u, 0u, 0u, 0u, 'O', 'k', ' ', 0xF0u, 0x9Fu, 0x98u, 0x80u,
+        0u, 3u, 0u, 0u, 0u, 'a', 0x00u, 'b',
+    };
+    CHECK(packed == &g_a11y_arr_tag && g_a11y_jni.live_local == 1);
+    CHECK(g_a11y_jni.len == sizeof(expected));
+    CHECK(memcmp(g_a11y_jni.bytes, expected, sizeof(expected)) == 0);
+    a11y_DeleteLocalRef(env, packed);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Undrained announcements are cleared at the start of the next event.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 3, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    g_a11y_event_cb = NULL;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 4, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // JNI exceptions in NewByteArray / SetByteArrayRegion clear the exception,
+    // release any local ref, and drop the failed batch without replay.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    for (int mode = 1; mode <= 3; ++mode) {
+        g_a11y_jni.fail_new_array = mode <= 2 ? mode : 0;
+        g_a11y_jni.fail_set_region = mode == 3;
+        g_a11y_jni.exc_clears = 0;
+        (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                                  0, 0, 0, 5, NULL, NULL, JNI_FALSE, JNI_TRUE);
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+        CHECK(!g_a11y_jni.exc && g_a11y_jni.exc_clears == 1);
+        CHECK(g_a11y_jni.live_local == 0);
+        g_a11y_jni.fail_new_array = 0;
+        g_a11y_jni.fail_set_region = false;
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+    }
+
+    // Stopped and trapped hosts reject announcements even when a11y is enabled.
+    BloodAndroidHost *host = blood_android_host_from_token((uint64_t)token);
+    CHECK(host != NULL);
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    host->stopped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 6, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->stopped = false;
+    host->trapped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 7, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->trapped = false;
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    g_a11y_jni.close_fn(env, &g_a11y_cls_tag, token);
+    CHECK(g_a11y_close_calls == 1 && g_a11y_jni.live_global == 0 && g_a11y_jni.live_local == 0);
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = NULL;
+    g_a11y_event_cb = NULL;
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
@@ -1898,6 +2245,7 @@ int main(void) {
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
     if (run_text_color_probe_tests() != 0) return 1;
     if (run_a11y_announce_tests() != 0) return 1;
+    if (run_a11y_announce_host_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }

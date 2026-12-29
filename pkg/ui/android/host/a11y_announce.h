@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../ui_ime.h"
+
 // Wire record: [polite: u8 (0 or 1)][len: u32 LE][utf8: len bytes].
 #define BLOOD_ANDROID_ANNOUNCE_HEADER_BYTES 5u
 // Keep UTF-16 AccessibilityEvent parcels well below Android's ~1 MiB Binder buffer.
@@ -22,46 +24,6 @@ typedef struct BloodAndroidAnnouncements {
     uint32_t count;
 } BloodAndroidAnnouncements;
 
-// Strict RFC 3629 UTF-8 validator (Unicode Table 3-7). Rejects overlong forms,
-// UTF-16 surrogates, code points above U+10FFFF, stray continuations, and truncation.
-static inline bool blood_android_valid_utf8(const uint8_t *src, size_t len) {
-    if (len == 0u) return true;
-    if (src == NULL) return false;
-    size_t i = 0u;
-    while (i < len) {
-        uint8_t b0 = src[i];
-        if (b0 < 0x80u) {
-            i += 1u;
-            continue;
-        }
-        size_t need = 0u;
-        uint8_t lo = 0x80u;
-        uint8_t hi = 0xBFu;
-        if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            need = 2u;
-        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            need = 3u;
-            if (b0 == 0xE0u) lo = 0xA0u;
-            if (b0 == 0xEDu) hi = 0x9Fu;
-        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            need = 4u;
-            if (b0 == 0xF0u) lo = 0x90u;
-            if (b0 == 0xF4u) hi = 0x8Fu;
-        } else {
-            return false;
-        }
-        if (need > len - i) return false;
-        for (size_t k = 1u; k < need; ++k) {
-            uint8_t bk = src[i + k];
-            uint8_t clo = (k == 1u) ? lo : 0x80u;
-            uint8_t chi = (k == 1u) ? hi : 0xBFu;
-            if (bk < clo || bk > chi) return false;
-        }
-        i += need;
-    }
-    return true;
-}
-
 static inline bool blood_android_announce_push(
     BloodAndroidAnnouncements *q, const uint8_t *text, uint64_t len, bool polite) {
     if (q == NULL || text == NULL || len == 0uLL) return false;
@@ -69,7 +31,7 @@ static inline bool blood_android_announce_push(
     if (q->payload_bytes > BLOOD_ANDROID_MAX_ANNOUNCE_BYTES) return false;
     if (len > BLOOD_ANDROID_MAX_ANNOUNCE_BYTES - q->payload_bytes) return false;
     size_t n = (size_t)len;
-    if (!blood_android_valid_utf8(text, n)) return false;
+    if (ui_utf8_clamp(text, n, n) != n) return false;
 
     const size_t max_buf =
         (size_t)BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE * BLOOD_ANDROID_ANNOUNCE_HEADER_BYTES +
