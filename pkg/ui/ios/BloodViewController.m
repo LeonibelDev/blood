@@ -44,7 +44,8 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) CFTimeInterval flingTime;
 @property(nonatomic) BOOL dragging, controlDrag, hasVelocity, flingActive, flingStarted;
 @property(nonatomic) BOOL wantsKeyboard, wantsFrame, mirroring, suspended, retry, inFlight;
-@property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush, pendingScrollCancel;
+@property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
+@property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
 @property(nonatomic) CGFloat scale, pendingScale;
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
@@ -162,7 +163,9 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     bool sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0uLL) && [NSThread isMainThread];
     if (nm) NSLog(@"Blood iOS: image uploads unavailable");
     // Extend a solid root behind the safe area, using the same linear sRGB as Metal.
-    if (!offscreen && nq && q[0].fill[3] == 1 && q[0].rect[2] >= s.size.width && q[0].rect[3] >= s.size.height) {
+    if (!offscreen && nq && q[0].fill[3] == 1 &&
+        s.size.width > 0 && s.size.height > 0 &&
+        q[0].rect[2] >= s.size.width && q[0].rect[3] >= s.size.height) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
         CGFloat rgba[] = {q[0].fill[0], q[0].fill[1], q[0].fill[2], 1};
         CGColorRef color = CGColorCreate(space, rgba);
@@ -272,6 +275,13 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
         | (momentumPhase << UI_WHEEL_MOMENTUM_SHIFT);
 }
 
+static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
+    return isfinite(size.width) && isfinite(size.height) &&
+           size.width >= 1 && size.height >= 1 &&
+           size.width <= (CGFloat)UINT32_MAX && size.height <= (CGFloat)UINT32_MAX &&
+           isfinite((float)scale) && (float)scale > 0.0f;
+}
+
 @implementation BloodSurface
 + (Class)layerClass { return CAMetalLayer.class; }
 - (BOOL)canBecomeFirstResponder { return YES; }
@@ -323,13 +333,20 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     _flingTime = 0;
 }
 
-- (void)stopFlingWithPhase:(uint32_t)momentumPhase atNs:(uint64_t)nowNs {
+// Returns NO only when a terminal Scroll was attempted and send: returned NO.
+- (BOOL)stopFlingWithPhase:(uint32_t)momentumPhase atNs:(uint64_t)nowNs {
     BOOL notify = _flingActive && _flingStarted && momentumPhase != UI_WHEEL_PHASE_NONE;
     [self clearFling];
-    if (notify) {
-        [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, momentumPhase)
-                 a:0 b:0 text:nil atNs:nowNs];
+    if (!notify) {
+        [self updateLinkPaused];
+        return YES;
     }
+    if (![self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, momentumPhase)
+                  a:0 b:0 text:nil atNs:nowNs]) {
+        [self updateLinkPaused];
+        return NO;
+    }
+    return YES;
 }
 
 - (void)updateLinkPaused {
@@ -337,26 +354,33 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
         (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
 }
 
-- (void)flushPendingScrollCancel {
-    if (!_pendingScrollCancel) return;
-    _pendingScrollCancel = NO;
-    if (!_renderer) return;
-    BOOL sent = [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE)
-                         a:0 b:0 text:nil];
-    if (!sent && !_suspended && !blood_last_trap_code()) {
-        _pendingScrollCancel = YES;
+// Returns NO only when a pending terminal Scroll was attempted and send: returned NO.
+- (BOOL)flushPendingScrollEnd {
+    uint32_t mods = _pendingScrollEndMods;
+    if (!mods) return YES;
+    _pendingScrollEndMods = 0;
+    if (!_renderer) return YES;
+    if (![self send:Scroll mods:mods a:0 b:0 text:nil]) {
+        if (!_suspended && !blood_last_trap_code()) _pendingScrollEndMods = mods;
+        return NO;
     }
+    return YES;
 }
 
 - (void)suspend:(NSNotification *)notification {
     (void)notification;
-    if (_dragging) _pendingScrollCancel = YES;
+    if (_dragging) {
+        _pendingScrollEndMods = scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
+    } else if (_flingActive && _flingStarted) {
+        _pendingScrollEndMods = scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
+    }
     _finger = nil;
     _controlDrag = NO;
     _dragging = NO;
     _hasVelocity = NO;
     _velocity = CGPointZero;
     _pendingResize = NO;
+    _retry = NO;
     _wantsFrame = NO;
     [self clearFling];
     _suspended = YES;
@@ -372,7 +396,7 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
 
 - (void)applyResize:(CGSize)size scale:(CGFloat)scale {
     _pendingResize = NO;
-    if (_suspended || !self.window || size.width < 1 || size.height < 1 || scale <= 0) {
+    if (_suspended || !self.window || !validSurfaceGeometry(size, scale)) {
         [self updateLinkPaused];
         return;
     }
@@ -384,33 +408,45 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     BOOL wasFlushing = _flushingResize;
     _flushingResize = YES;
     BOOL changed = !CGSizeEqualToSize(_size, size) || _scale != scale;
-    // Release a direct scroll interrupted by suspend before resizing or delivering Resize.
-    if (_pendingScrollCancel) {
-        [self flushPendingScrollCancel];
-        if (_suspended || !self.window || blood_last_trap_code()) {
+    // Release a scroll or fling interrupted by suspend before resizing or delivering Resize.
+    if (_pendingScrollEndMods) {
+        BOOL ok = [self flushPendingScrollEnd];
+        if (!ok || _suspended || !self.window) {
             _flushingResize = wasFlushing;
+            [self updateLinkPaused];
             return;
         }
         if (_pendingResize) {
             size = _pendingSize;
             scale = _pendingScale;
             _pendingResize = NO;
+            if (!validSurfaceGeometry(size, scale)) {
+                _flushingResize = wasFlushing;
+                [self updateLinkPaused];
+                return;
+            }
             changed = !CGSizeEqualToSize(_size, size) || _scale != scale;
         }
     }
     // End any active fling before resizing Metal so its frame stays at the old viewport size.
     if (changed && _flingActive) {
         if (_renderer) {
-            [self stopFlingWithPhase:UI_WHEEL_PHASE_ENDED
-                                atNs:(uint64_t)(CACurrentMediaTime() * 1e9)];
-            if (_suspended || !self.window || blood_last_trap_code()) {
+            BOOL ok = [self stopFlingWithPhase:UI_WHEEL_PHASE_ENDED
+                                          atNs:(uint64_t)(CACurrentMediaTime() * 1e9)];
+            if (!ok || _suspended || !self.window) {
                 _flushingResize = wasFlushing;
+                [self updateLinkPaused];
                 return;
             }
             if (_pendingResize) {
                 size = _pendingSize;
                 scale = _pendingScale;
                 _pendingResize = NO;
+                if (!validSurfaceGeometry(size, scale)) {
+                    _flushingResize = wasFlushing;
+                    [self updateLinkPaused];
+                    return;
+                }
                 changed = !CGSizeEqualToSize(_size, size) || _scale != scale;
             }
         } else {
@@ -457,7 +493,7 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     [super layoutSubviews];
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
     CGFloat scale = self.window.screen.scale;
-    if (_suspended || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
+    if (_suspended || !self.window || !validSurfaceGeometry(size, scale)) return;
     // Record reentrant geometry before the equality shortcut so A->B->A drops stale B.
     if (_inFlight || _flushingResize || _deferResizeFlush) {
         _pendingResize = YES;
@@ -476,7 +512,7 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     if (!isfinite(now) || now <= 0) now = CACurrentMediaTime();
     if (!isfinite(_flingTime) || _flingTime <= 0 || now <= _flingTime) {
         _flingTime = now;
-        _link.paused = NO;
+        [self updateLinkPaused];
         return;
     }
     double dt = now - _flingTime;
@@ -506,27 +542,33 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     if (hypot(vx1, vy1) < kScrollStopVelocity) {
         BOOL wasStarted = _flingStarted;
         [self clearFling];
+        BOOL sent = NO;
         if (wasStarted) {
-            [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED)
-                     a:ax b:ay text:nil];
+            sent = [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED)
+                            a:ax b:ay text:nil];
         } else if (ax != 0 || ay != 0) {
-            [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_BEGAN)
-                     a:ax b:ay text:nil];
-            [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED)
-                     a:0 b:0 text:nil];
+            sent = [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_BEGAN)
+                            a:ax b:ay text:nil];
+            if (sent) {
+                sent = [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED)
+                                a:0 b:0 text:nil];
+            }
         } else {
-            [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
+            sent = [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
         }
+        if (!sent) [self updateLinkPaused];
         return;
     }
 
+    BOOL sent = NO;
     if (ax != 0 || ay != 0) {
         uint32_t phase = _flingStarted ? UI_WHEEL_PHASE_CHANGED : UI_WHEEL_PHASE_BEGAN;
         _flingStarted = YES;
-        [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, phase) a:ax b:ay text:nil];
+        sent = [self send:Scroll mods:scrollMods(UI_WHEEL_PHASE_NONE, phase) a:ax b:ay text:nil];
     } else {
-        [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
+        sent = [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
     }
+    if (!sent) [self updateLinkPaused];
 }
 
 - (void)tick:(CADisplayLink *)link {
@@ -673,7 +715,7 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
         [self clearActiveTextInputResponder];
         [self clearFling];
         _pendingResize = NO;
-        _pendingScrollCancel = NO;
+        _pendingScrollEndMods = 0;
         _retry = NO;
         _wantsFrame = NO;
         _link.paused = YES;
@@ -776,10 +818,10 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
     _dragging = _controlDrag = _hasVelocity = NO;
     _velocity = CGPointZero;
     _lastSampleTime = _lastMoveTime = isfinite(touch.timestamp) ? touch.timestamp : 0;
-    uint64_t nowNs = (uint64_t)(CACurrentMediaTime() * 1e9);
-    if (_pendingScrollCancel) {
-        [self flushPendingScrollCancel];
+    if (_pendingScrollEndMods) {
+        [self flushPendingScrollEnd];
     }
+    uint64_t nowNs = (uint64_t)(CACurrentMediaTime() * 1e9);
     if (_flingActive) {
         // Keep Cancelled and Down adjacent so a reentrant resize cannot disarm stop-tap absorption.
         BOOL wasDeferring = _deferResizeFlush;
@@ -807,6 +849,7 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
         }
         return;
     }
+    [self recordVelocityAt:p time:touch.timestamp];
     BOOL began = NO;
     if (!_dragging && hypot(p.x - _origin.x, p.y - _origin.y) > 7) {
         _dragging = YES;
@@ -814,7 +857,6 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
         [self point:UI_EV_BLUR at:_origin];
     }
     if (_dragging) {
-        [self recordVelocityAt:p time:touch.timestamp];
         // EV_SCROLL uses content-motion sign (+a right, +b down, matching AppKit).
         int32_t ax = fixed(p.x - _previous.x);
         int32_t ay = fixed(p.y - _previous.y);
@@ -860,13 +902,13 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
                  endTime >= lastMove && (endTime - lastMove) <= kScrollStaleDt;
     if (fresh && isfinite(vel.x) && isfinite(vel.y) &&
         hypot(vel.x, vel.y) >= kScrollMinFlingVelocity &&
-        !_suspended && !blood_last_trap_code()) {
+        !_suspended && _renderer && _handle && !blood_last_trap_code()) {
         _flingVelocity = vel;
         _flingRemainder = CGPointZero;
         _flingTime = endTime > 0 ? endTime : CACurrentMediaTime();
         _flingActive = YES;
         _flingStarted = NO;
-        _link.paused = NO;
+        [self updateLinkPaused];
     }
     [self syncKeyboard:NO];
 }
@@ -888,6 +930,11 @@ static uint32_t scrollMods(uint32_t phase, uint32_t momentumPhase) {
 }
 - (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)direction {
     if (direction != UIAccessibilityScrollDirectionDown && direction != UIAccessibilityScrollDirectionUp) return NO;
+    if (_flingActive) {
+        BOOL ok = [self stopFlingWithPhase:UI_WHEEL_PHASE_ENDED
+                                      atNs:(uint64_t)(CACurrentMediaTime() * 1e9)];
+        if (!ok || _suspended) return NO;
+    }
     [self point:Move at:CGPointMake(_size.width / 2, _size.height / 2)];
     CGFloat delta = _size.height / 3 * (direction == UIAccessibilityScrollDirectionDown ? -1 : 1);
     [self send:Scroll mods:0 a:0 b:fixed(delta) text:nil];

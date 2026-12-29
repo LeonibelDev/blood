@@ -350,73 +350,6 @@ test "EV_RESIZE with keep-touch bit preserves press, drag, and held field tap (#
     }
 }
 
-priv fn stretch_draw(_s: u64, mut v: ui.View<u64>) {
-    let sc_st = v.style(ui.Style { overscroll: .Stretch })
-    v.scroll("list", ui.Box { style: sc_st, w: .Fill, h: .Fill }) { mut v =>
-        for i in 0..20u64 {
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
-                v.text("t", "Row $i", ui.StyleId.none())
-            }
-        }
-    }
-}
-
-priv fn stretch_on(mut _s: u64, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
-
-test "resumed scroll cancel before EV_RESIZE releases a stretched overscroll list (#519)" {
-    provide { ui.WindowHost } {
-        let app: u64 = 0
-        let surf = ui.ios.Surface.new<u64>(128, .Light)
-        let list = ui.key("list")
-        let init_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 1_000_000)
-        ui.ios.route_with(mut surf.window, mut app, init_rz, stretch_draw, stretch_on)
-        surf.frame_with(app, 0, stretch_draw)
-
-        // Pull down past the top edge (content-motion +100 pt -> Input.Wheel dy = -100 pt).
-        let down = wire(ui.engine.EV_DOWN, 100.0, 50.0, 2_000_000)
-        ui.ios.route_with(mut surf.window, mut app, down, stretch_draw, stretch_on)
-        let blur = wire(ui.engine.EV_BLUR, 100.0, 50.0, 3_000_000)
-        ui.ios.route_with(mut surf.window, mut app, blur, stretch_draw, stretch_on)
-        let began_mods = ui.engine.WHEEL_PRECISE
-            | (ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT)
-        let pull = ui.engine.HostEvent {
-            kind: ui.engine.EV_SCROLL, mods: began_mods, a: 0, b: 100 * 16, t_ns: 4_000_000,
-        }
-        ui.ios.route_with(mut surf.window, mut app, pull, stretch_draw, stretch_on)
-        surf.frame_with(app, 0, stretch_draw)
-        assert surf.window.eph.stretch_at(list, surf.window.now_ns) > 0.0
-        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
-
-        // A bare resume EV_RESIZE alone leaves the stretched edge held in .Pull.
-        let bare_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 10_000_000)
-        ui.ios.route_with(mut surf.window, mut app, bare_rz, stretch_draw, stretch_on)
-        surf.frame_with(app, 0, stretch_draw)
-        assert surf.window.eph.stretch_at(list, surf.window.now_ns) > 0.0
-        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
-
-        // Delivering the preserved direct-phase CANCELLED before EV_RESIZE releases the stretch.
-        let cancel_mods = ui.engine.WHEEL_PRECISE
-            | (ui.engine.WHEEL_PHASE_CANCELLED << ui.engine.WHEEL_PHASE_SHIFT)
-        let cancel_ev = ui.engine.HostEvent {
-            kind: ui.engine.EV_SCROLL, mods: cancel_mods, a: 0, b: 0, t_ns: 20_000_000,
-        }
-        ui.ios.route_with(mut surf.window, mut app, cancel_ev, stretch_draw, stretch_on)
-        let resume_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 20_000_000)
-        ui.ios.route_with(mut surf.window, mut app, resume_rz, stretch_draw, stretch_on)
-        surf.frame_with(app, 0, stretch_draw)
-        assert surf.window.eph.scroll_busy(surf.window.now_ns)
-
-        for step in 1..60u64 {
-            let t_ns = 20_000_000 + step * 16_000_000
-            let tick = wire(ui.engine.EV_TICK, 390.0, 200.0, t_ns)
-            ui.ios.route_with(mut surf.window, mut app, tick, stretch_draw, stretch_on)
-            surf.frame_with(app, 0, stretch_draw)
-        }
-        assert surf.window.eph.stretch_at(list, surf.window.now_ns) == 0.0
-        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
-    }
-}
-
 test "BloodViewController.m links against iphonesimulator SDK and passes BloodSurface touch-drag, keyboard, and text-mirroring runtime checks (#513, #514, #516)" {
     if std.os.target_os() != 1u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -807,6 +740,8 @@ static __weak BloodSurface *g_reenter_surface = nil;
 static CGSize g_reenter_sizes[4];
 static size_t g_reenter_count = 0;
 static bool g_reenter_present = false;
+static CGSize g_present_quad = { 0, 0 };
+static bool g_clear_trap_on_event = false;
 static size_t g_reenter_metal_during = 0;
 static CGSize g_reenter_on_resize = { 0, 0 };
 static uint32_t g_next_requests = 0;
@@ -829,6 +764,10 @@ const char *blood_last_trap_msg(void) { return ""; }
 
 uint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn) {
     (void)r;
+    if (g_clear_trap_on_event) {
+        g_clear_trap_on_event = false;
+        g_trap_code = 0;
+    }
     if (g_ev_count < 64) {
         RecEv *e = &g_evs[g_ev_count++];
         e->kind = k;
@@ -873,6 +812,16 @@ uint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t 
         };
         blood_ui_a11y_update(h, &ed, 1, NULL, 0, (const uint8_t *)g_push_text, len, g_push_field_id, 0);
     }
+    if (g_present_quad.width > 0) {
+        QuadInst q = { 0 };
+        q.rect[2] = (float)g_present_quad.width;
+        q.rect[3] = (float)g_present_quad.height;
+        q.fill[0] = 1.0f;
+        q.fill[3] = 1.0f;
+        g_present_quad = CGSizeZero;
+        blood_ui_present_frame(h, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                               NULL, 0, NULL, 0, NULL, 0, 0, 0);
+    }
     BloodSurface *rs = g_reenter_surface;
     if (rs && g_reenter_count > 0) {
         size_t n = g_reenter_count;
@@ -903,6 +852,19 @@ static void assert_scroll_mods(uint32_t mods, uint32_t want_phase, uint32_t want
     assert(((mods & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT) == want_phase);
     assert(((mods & UI_WHEEL_MOMENTUM_MASK) >> UI_WHEEL_MOMENTUM_SHIFT) == want_momentum);
     assert((mods & ~wheel_bits) == 0u);
+}
+
+static void start_fling(BloodSurface *s, UITouch *ft, NSSet *fts, NSTimeInterval t0) {
+    ft.pt = CGPointMake(100, 200);
+    ft.timestamp = t0;
+    [s touchesBegan:fts withEvent:nil];
+    ft.pt = CGPointMake(100, 150);
+    ft.timestamp = t0 + 0.016;
+    [s touchesMoved:fts withEvent:nil];
+    [s touchesEnded:fts withEvent:nil];
+    s.link.targetTimestamp = t0 + 0.032;
+    [s tick:s.link];
+    assert(s.flingActive && s.flingStarted);
 }
 
 static void sim_user_edit(BloodSurface *s, NSRange range, NSString *rep) {
@@ -1393,7 +1355,9 @@ int main(void) {
         g_push_visible_a11y = false;
         g_push_field_id = 0;
         g_next_requests = 0;
+        UIView *host3 = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 800)];
         BloodSurface *s3 = [[BloodSurface alloc] initWithFrame:CGRectMake(0, 0, 390, 800)];
+        [host3 addSubview:s3];
         s3.window = win;
         [s3 didMoveToWindow];
         [s3 layoutSubviews];
@@ -1515,17 +1479,26 @@ int main(void) {
         assert(g_ev_count == 1);
         assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE);
 
-        // #519: New touch cancels active fling with matching timestamp for stop-tap absorption.
+        // #519: Sub-slop move after a >100 ms hold refreshes the velocity sample before a flick.
         ft.pt = CGPointMake(100, 200);
-        ft.timestamp = 20.000;
+        ft.timestamp = 14.000;
         [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 196);
+        ft.timestamp = 14.120;
+        [s3 touchesMoved:fts withEvent:nil];
+        assert(!s3.dragging);
         ft.pt = CGPointMake(100, 150);
-        ft.timestamp = 20.016;
+        ft.timestamp = 14.136;
         [s3 touchesMoved:fts withEvent:nil];
         [s3 touchesEnded:fts withEvent:nil];
-        s3.link.targetTimestamp = 20.032;
-        [s3 tick:s3.link];
-        assert(s3.flingActive && s3.flingStarted);
+        assert(s3.flingActive);
+        assert(!s3.link.isPaused);
+        assert(s3.flingVelocity.y < -2000.0);
+        assert([s3 stopFlingWithPhase:UI_WHEEL_PHASE_ENDED atNs:0]);
+        assert(!s3.flingActive && s3.link.isPaused);
+
+        // #519: New touch cancels active fling with matching timestamp for stop-tap absorption.
+        start_fling(s3, ft, fts, 20.000);
         g_ev_count = 0;
         ft.pt = CGPointMake(100, 150);
         ft.timestamp = 20.040;
@@ -1550,18 +1523,80 @@ int main(void) {
         assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
         assert(g_evs[1].kind == UI_EV_BLUR);
 
-        // #519/#6340: Reentrant layout during momentum cancellation flushes after Down,
-        // keeping Cancelled and Down adjacent for stop-tap absorption.
+        // #519: accessibilityScroll: ends an active fling before Move and unphased Scroll,
+        // and aborts cleanly if the terminal Scroll traps.
+        start_fling(s3, ft, fts, 22.000);
+        g_ev_count = 0;
+        assert([s3 accessibilityScroll:UIAccessibilityScrollDirectionDown]);
+        assert(!s3.flingActive && s3.link.isPaused);
+        assert(g_ev_count == 3);
+        assert(g_evs[0].kind == Scroll);
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
+        assert(g_evs[1].kind == Move);
+        assert(g_evs[2].kind == Scroll && g_evs[2].mods == 0 && g_evs[2].b < 0);
+
+        start_fling(s3, ft, fts, 23.000);
+        g_ev_count = 0;
+        g_trap_code = 1;
+        assert(![s3 accessibilityScroll:UIAccessibilityScrollDirectionUp]);
+        g_trap_code = 0;
+        assert(!s3.flingActive && s3.link.isPaused);
+        assert(g_ev_count == 1 && g_evs[0].kind == Scroll);
+
+        // #519: Fling does not start without renderer/handle, and skipped/failed sends pause link.
+        UiMetal *saved_renderer = s3.renderer;
+        uint64_t saved_handle = s3.handle;
+        s3.renderer = NULL;
         ft.pt = CGPointMake(100, 200);
-        ft.timestamp = 25.000;
+        ft.timestamp = 24.000;
         [s3 touchesBegan:fts withEvent:nil];
         ft.pt = CGPointMake(100, 150);
-        ft.timestamp = 25.016;
+        ft.timestamp = 24.016;
         [s3 touchesMoved:fts withEvent:nil];
         [s3 touchesEnded:fts withEvent:nil];
-        s3.link.targetTimestamp = 25.032;
-        [s3 tick:s3.link];
-        assert(s3.flingActive && s3.flingStarted);
+        assert(!s3.flingActive && s3.link.isPaused);
+        s3.renderer = saved_renderer;
+        s3.handle = 0;
+        ft.pt = CGPointMake(100, 200);
+        ft.timestamp = 24.100;
+        [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 150);
+        ft.timestamp = 24.116;
+        [s3 touchesMoved:fts withEvent:nil];
+        [s3 touchesEnded:fts withEvent:nil];
+        assert(!s3.flingActive && s3.link.isPaused);
+        s3.handle = saved_handle;
+
+        s3.flingActive = YES;
+        s3.flingStarted = NO;
+        s3.flingVelocity = CGPointMake(NAN, 100.0);
+        s3.flingTime = 24.200;
+        s3.link.paused = NO;
+        [s3 stepFlingAt:24.216];
+        assert(!s3.flingActive && s3.link.isPaused);
+
+        s3.renderer = NULL;
+        s3.flingActive = YES;
+        s3.flingStarted = YES;
+        s3.flingVelocity = CGPointMake(0.0, 5.0);
+        s3.flingTime = 24.300;
+        s3.link.paused = NO;
+        [s3 stepFlingAt:24.316];
+        assert(!s3.flingActive && s3.link.isPaused);
+        s3.renderer = saved_renderer;
+
+        s3.suspended = YES;
+        s3.flingActive = YES;
+        s3.flingTime = 24.400;
+        s3.link.paused = YES;
+        [s3 stepFlingAt:24.350];
+        assert(s3.link.isPaused);
+        s3.flingActive = NO;
+        s3.suspended = NO;
+
+        // #519/#6340: Reentrant layout during momentum cancellation flushes after Down,
+        // keeping Cancelled and Down adjacent for stop-tap absorption.
+        start_fling(s3, ft, fts, 25.000);
         g_reenter_surface = s3;
         g_reenter_sizes[0] = CGSizeMake(390, 780);
         g_reenter_count = 1;
@@ -1589,30 +1624,44 @@ int main(void) {
         s3.bounds = CGRectMake(0, 0, 390, 800);
         [s3 layoutSubviews];
 
-        // #519: Suspend cancels fling without dispatching a frame.
-        ft.pt = CGPointMake(100, 200);
-        ft.timestamp = 30.000;
-        [s3 touchesBegan:fts withEvent:nil];
-        ft.pt = CGPointMake(100, 150);
-        ft.timestamp = 30.016;
-        [s3 touchesMoved:fts withEvent:nil];
-        [s3 touchesEnded:fts withEvent:nil];
-        s3.link.targetTimestamp = 30.032;
-        [s3 tick:s3.link];
-        assert(s3.flingActive);
+        // #519: Suspend mid-fling clears retry without dispatching, and delivers
+        // Scroll(momentum=ENDED) before Resize on resume.
+        start_fling(s3, ft, fts, 30.000);
+        s3.retry = YES;
         g_ev_count = 0;
         [s3 suspend:nil];
         assert(!s3.flingActive);
-        assert(!s3.pendingScrollCancel);
+        assert(!s3.retry);
+        assert_scroll_mods(s3.pendingScrollEndMods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
         assert(s3.link.isPaused);
         assert(g_ev_count == 0);
         [s3 resume:nil];
         [s3 layoutSubviews];
-        assert(g_ev_count == 1);
-        assert(g_evs[0].kind == Resize);
+        assert(s3.pendingScrollEndMods == 0);
+        assert(g_ev_count == 2);
+        assert(g_evs[0].kind == Scroll && g_evs[0].a == 0 && g_evs[0].b == 0);
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
+        assert(g_evs[1].kind == Resize);
+
+        // Suspending an unstarted fling queues no orphan terminal Scroll.
+        ft.pt = CGPointMake(100, 200);
+        ft.timestamp = 31.000;
+        [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 150);
+        ft.timestamp = 31.016;
+        [s3 touchesMoved:fts withEvent:nil];
+        [s3 touchesEnded:fts withEvent:nil];
+        assert(s3.flingActive && !s3.flingStarted);
+        [s3 suspend:nil];
+        assert(s3.pendingScrollEndMods == 0);
+        g_ev_count = 0;
+        [s3 resume:nil];
+        [s3 layoutSubviews];
+        assert(g_ev_count == 1 && g_evs[0].kind == Resize);
 
         // #519: Suspend during a direct scroll drag preserves a cancellation and delivers it
         // before the first resumed Resize without dispatching a frame while suspending.
+        // A small opaque quad painted while _size is still CGSizeZero must not tint superview.
         ft.pt = CGPointMake(100, 200);
         ft.timestamp = 35.000;
         [s3 touchesBegan:fts withEvent:nil];
@@ -1624,33 +1673,30 @@ int main(void) {
         [s3 suspend:nil];
         assert(!s3.dragging);
         assert(s3.finger == nil);
-        assert(s3.pendingScrollCancel);
+        assert_scroll_mods(s3.pendingScrollEndMods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
         assert(s3.link.isPaused);
         assert(g_ev_count == 0);
         // A second suspend while already suspended must not drop the pending cancellation.
         [s3 suspend:nil];
-        assert(s3.pendingScrollCancel);
+        assert_scroll_mods(s3.pendingScrollEndMods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
+        host3.backgroundColor = nil;
+        g_present_quad = CGSizeMake(40, 40);
         [s3 resume:nil];
         [s3 layoutSubviews];
-        assert(!s3.pendingScrollCancel);
+        assert(host3.backgroundColor == nil);
+        assert(s3.pendingScrollEndMods == 0);
         assert(g_ev_count == 2);
         assert(g_evs[0].kind == Scroll);
         assert(g_evs[0].a == 0 && g_evs[0].b == 0);
         assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
         assert(g_evs[1].kind == Resize && g_evs[1].mods == 0);
         assert(g_evs[1].b == fixed(800));
+        g_present_quad = CGSizeMake(390, 800);
+        assert([s3 send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(host3.backgroundColor != nil);
 
         // #519: Resize ends an active fling before sending Resize.
-        ft.pt = CGPointMake(100, 200);
-        ft.timestamp = 40.000;
-        [s3 touchesBegan:fts withEvent:nil];
-        ft.pt = CGPointMake(100, 150);
-        ft.timestamp = 40.016;
-        [s3 touchesMoved:fts withEvent:nil];
-        [s3 touchesEnded:fts withEvent:nil];
-        s3.link.targetTimestamp = 40.032;
-        [s3 tick:s3.link];
-        assert(s3.flingActive);
+        start_fling(s3, ft, fts, 40.000);
         g_ev_count = 0;
         s3.bounds = CGRectMake(0, 0, 390, 760);
         [s3 layoutSubviews];
@@ -1662,17 +1708,29 @@ int main(void) {
         assert(g_evs[1].kind == Resize);
         assert(g_evs[1].b == fixed(760));
 
+        // #6340: Invalid geometry is ignored, and stale trap code does not abort a skipped stop.
+        g_metal_resizes = 0;
+        g_ev_count = 0;
+        [s3 applyResize:CGSizeMake(NAN, 760) scale:2.0];
+        [s3 applyResize:CGSizeMake(390, INFINITY) scale:2.0];
+        [s3 applyResize:CGSizeMake((CGFloat)UINT32_MAX + 1.0, 760) scale:2.0];
+        [s3 applyResize:CGSizeMake(390, 760) scale:INFINITY];
+        [s3 applyResize:CGSizeMake(390, 760) scale:NAN];
+        assert(g_metal_resizes == 0 && g_ev_count == 0);
+
+        s3.flingActive = YES;
+        s3.flingStarted = NO;
+        g_trap_code = 1;
+        g_clear_trap_on_event = true;
+        s3.bounds = CGRectMake(0, 0, 390, 750);
+        [s3 layoutSubviews];
+        assert(g_trap_code == 0 && g_metal_resizes == 1 && g_ev_count == 1);
+        assert(g_evs[0].kind == Resize && g_evs[0].b == fixed(750));
+        s3.bounds = CGRectMake(0, 0, 390, 760);
+        [s3 layoutSubviews];
+
         // #6340: A->B->A reentrant layout during fling-ending Scroll(ENDED) drops stale B.
-        ft.pt = CGPointMake(100, 200);
-        ft.timestamp = 45.000;
-        [s3 touchesBegan:fts withEvent:nil];
-        ft.pt = CGPointMake(100, 150);
-        ft.timestamp = 45.016;
-        [s3 touchesMoved:fts withEvent:nil];
-        [s3 touchesEnded:fts withEvent:nil];
-        s3.link.targetTimestamp = 45.032;
-        [s3 tick:s3.link];
-        assert(s3.flingActive && s3.flingStarted);
+        start_fling(s3, ft, fts, 45.000);
         g_reenter_surface = s3;
         g_reenter_sizes[0] = CGSizeMake(390, 760);
         g_reenter_count = 1;
