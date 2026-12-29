@@ -34,4 +34,6 @@ blood-dev bsqlite-trust sync /path/to/bsqlite
 
 `blood-dev bsqlite-trust sync` generates its empty WAL base fixture,
 1,000-insert SQL scripts, and in-process `libsqlite3.a` runner inside a
-temporary directory and deletes them on exit.
+temporary directory and deletes them on exit. Output directories and oracle
+inputs must be regular non-symlink entries, and child processes run with a
+minimal environment (`LD_LIBRARY_PATH` is not forwarded).

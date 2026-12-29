@@ -126,7 +126,7 @@ priv fn bsqlite_trust_run_sync(
     oracle_arg: Option<str>,
 ) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     if !std.os.linux() {
         fail .Runtime { message: "sync is only supported on Linux (requires strace)" }
@@ -134,7 +134,10 @@ priv fn bsqlite_trust_run_sync(
     let repo_root: str = bsqlite_trust_discover_repo(repo_arg)?
     let pin: BsqliteTrustPin = bsqlite_trust_read_pin(repo_root)?
 
-    let bsqlite_bin: str = bsqlite_trust_resolve_tool(bsqlite_arg, "bsqlite")?
+    let call_dir: str = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve current directory: $kind" },
+    }
+    let bsqlite_bin: str = bsqlite_trust_resolve_exec_path(bsqlite_arg, call_dir, "bsqlite")?
     let oracle_raw: str = match oracle_arg {
         .Some(p) => p.clone(),
         .None => std.path.join(repo_root, "target/oracle"),
@@ -152,19 +155,20 @@ priv fn bsqlite_trust_run_sync(
         fail .Runtime { message: "not executable: $sqlite_bin ($BSQLITE_TRUST_SYNC_HINT)" }
     }
     let _ = bsqlite_trust_require_regular(sqlite_lib, BSQLITE_TRUST_SYNC_HINT)?
-    let inc_st = bsqlite_trust_lstat_optional(sqlite_inc)?
+    let inc_st = lstat_optional(sqlite_inc)?
     if !(inc_st is .Some(st) && st.kind is .Dir) {
         fail .Runtime { message: "missing $sqlite_inc ($BSQLITE_TRUST_SYNC_HINT)" }
     }
     let _ = bsqlite_trust_require_regular(sqlite_hdr, BSQLITE_TRUST_SYNC_HINT)?
 
-    let gcc_bin: str = bsqlite_trust_resolve_tool("gcc", "gcc")?
-    let strace_bin: str = bsqlite_trust_resolve_tool("strace", "strace")?
+    let flavor = std.path.host_flavor()
+    let gcc_bin: str = resolve_tool("gcc", "gcc", flavor, .BinaryOnly)?
+    let strace_bin: str = resolve_tool("strace", "strace", flavor, .BinaryOnly)?
 
-    let watch = bsqlite_trust_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
 
-    let stage = bsqlite_trust_create_temp_stage("bsqlite-sync")?
+    let stage = create_stage_dir(resolve_tmp_root()?, "bsqlite-sync")?
     defer std.r#test.TempDir.close_quiet(move stage)
     let tmp: str = stage.path()
     let env: Vec<str> = bsqlite_trust_child_env(tmp)
@@ -176,7 +180,7 @@ priv fn bsqlite_trust_run_sync(
     // Build the disposable in-process libsqlite3 runner against the pinned archive.
     let lib_src: str = std.path.join(tmp, "bench_acid_lib.c")
     let lib_bin: str = std.path.join(tmp, "bench_acid_lib")
-    bsqlite_trust_write_atomic(lib_src, BSQLITE_TRUST_SYNC_CLIENT_C)?
+    write_regular_atomic(lib_src, BSQLITE_TRUST_SYNC_CLIENT_C)?
     bsqlite_trust_run_checked(
         gcc_bin,
         [
@@ -205,7 +209,7 @@ priv fn bsqlite_trust_run_sync(
     )?
     if !(jm_status is .Code { code: 0u8 }) {
         let detail: str = bsqlite_trust_read_stderr_detail(err_path)
-        fail bsqlite_trust_exit_error("sqlite3 journal_mode", jm_status, detail)
+        fail exit_error("sqlite3 journal_mode", jm_status, detail)
     }
     let jmode: str = bsqlite_trust_strip_trailing_eol(std.text.from_utf8_lossy(jm_raw.view_of()))
     if jmode != "wal" {
@@ -227,11 +231,11 @@ priv fn bsqlite_trust_run_sync(
     for (mode, mode_upper, min_wal) in modes {
         let sql_text: str = bsqlite_trust_sync_sql(mode_upper)
         let sql_path: str = std.path.join(tmp, "autocommit1k_${mode}.sql")
-        bsqlite_trust_write_atomic(sql_path, sql_text)?
+        write_regular_atomic(sql_path, sql_text)?
 
         for (kind, name, idx) in engines {
             let db: str = std.path.join(tmp, "run-${idx}-${mode}.db")
-            bsqlite_trust_copy_regular(base_db, db)?
+            copy_regular_file(base_db, db, .Replace)?
             bsqlite_trust_remove_if_present(log_path)?
 
             let args: Vec<str> = ["-qq", "-y", "-o", log_path.clone(), "-e", "trace=fsync,fdatasync", "--"]
@@ -273,7 +277,7 @@ priv fn bsqlite_trust_run_sync(
                 }
             }
             let db_wal: str = "${db}-wal"
-            if bsqlite_trust_lstat_optional(db_wal)? is .Some(st) {
+            if lstat_optional(db_wal)? is .Some(st) {
                 if !(st.kind is .File) || st.len > 0u64 {
                     fail .Runtime { message: "WAL not checkpointed: $db_wal" }
                 }

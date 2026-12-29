@@ -1020,27 +1020,11 @@ priv fn persisted_index(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Pr
     say("aliased journal, WAL, shm and main: four rejected writes, exact files")
 }
 
-priv fn is_lower_hex_64(s: str) -> bool {
-    if s.len() != 64u64 { return false }
-    for i in 0u64..64u64 {
-        let b: u8 = s.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 priv fn version_matches_pin(version: str, pin: SqlitePin) -> bool {
-    if pin.version.len() == 0u64 || !is_lower_hex_64(pin.source_id) { return false }
-    if std.text.contains(version, "\n") || std.text.contains(version, "\r") { return false }
-    let tokens: Vec<str> = []
-    let n: u64 = version.len()
-    let i: u64 = 0u64
-    while i < n {
-        while i < n && (version.byte(i) == ' ' || version.byte(i) == '\t') { i += 1u64 }
-        let start: u64 = i
-        while i < n && version.byte(i) != ' ' && version.byte(i) != '\t' { i += 1u64 }
-        if i > start { tokens.push(version[start..i].clone()) }
+    if std.text.contains(version, "\n") || std.text.contains(version, "\r") || std.text.contains(version, "\u{c}") {
+        return false
     }
+    let tokens: Vec<str> = std.text.split_whitespace(version)
     tokens.len() >= 4u64 && tokens[0u64] == pin.version && tokens[3u64] == pin.source_id
 }
 
@@ -1052,7 +1036,7 @@ priv fn run_all(blood: str, sqlite: str, pin: SqlitePin) needs { std.sys.Fs, std
     if darwin {
         ensure(sqlite == "/usr/bin/sqlite3" && std.text.contains(version, "aapl"), "unexpected darwin sqlite3: $sqlite ($version)")?
     } else {
-        ensure(pin.version.len() > 0u64 && is_lower_hex_64(pin.source_id),
+        ensure(pin.version.len() > 0u64 && pin.source_id.len() == 64u64 && std.enc.is_lower_hex(pin.source_id),
             "missing or invalid pinned sqlite3 version or source id")?
         ensure(version_matches_pin(version, pin),
             "unexpected linux sqlite3 version: $version (need ${pin.version} ${pin.source_id})")?

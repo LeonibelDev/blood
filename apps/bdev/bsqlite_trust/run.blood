@@ -70,15 +70,15 @@ priv fn bsqlite_trust_dispatch(args: [str]) -> u8
             },
         }
     } catch {
-        BsqliteTrustError.Usage { message } => {
+        ToolError.Usage { message } => {
             std.sys.Stdio.eprintln("$BSQLITE_TRUST_PROG: ${bdev_escape_diag(message)}")
             2u8
         },
-        BsqliteTrustError.Runtime { message } => {
+        ToolError.Runtime { message } => {
             std.sys.Stdio.eprintln("$BSQLITE_TRUST_PROG: ${bdev_escape_diag(message)}")
             1u8
         },
-        BsqliteTrustError.Interrupted { sig } => signal_exit_code(sig),
+        ToolError.Interrupted { sig } => signal_exit_code(sig),
     }
 }
 

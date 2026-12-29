@@ -89,8 +89,8 @@ priv fn bsqlite_trust_build_wal_fixture(
     stage_dir: str,
     env: [str],
     watch: std.sys.SignalWatcher,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { BsqliteTrustError } {
-    bsqlite_trust_check_signal(watch)?
+) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
     let err_path: str = std.path.join(stage_dir, "wal.err")
     let ready_path: str = std.path.join(stage_dir, "ready")
     let null_dev: str = bsqlite_trust_null_device()
@@ -114,7 +114,7 @@ priv fn bsqlite_trust_build_wal_fixture(
         fail .Runtime { message: "sqlite3 wal.db stdin ($path): $kind" }
     }
     loop {
-        let ready_opt = bsqlite_trust_lstat_optional(ready_path) catch {
+        let ready_opt = lstat_optional(ready_path) catch {
             err => {
                 std.sys.IoChild.abort(move child)
                 fail err
@@ -127,14 +127,14 @@ priv fn bsqlite_trust_build_wal_fixture(
                 let done = try std.sys.IoChild.close_exit(move child)
                 let detail: str = bsqlite_trust_read_stderr_detail(err_path)
                 match done {
-                    .Ok(status) => fail bsqlite_trust_exit_error("sqlite3 wal.db exited before ready", status, detail),
+                    .Ok(status) => fail exit_error("sqlite3 wal.db exited before ready", status, detail),
                     .Err(std.sys.IoError { kind, .. }) => {
                         fail .Runtime { message: "sqlite3 wal.db exited before ready: $kind" }
                     },
                 }
             },
             .Ok(.None) => {
-                bsqlite_trust_check_signal(watch) catch {
+                check_signal(watch) catch {
                     err => {
                         std.sys.IoChild.abort(move child)
                         fail err
@@ -157,11 +157,11 @@ priv fn bsqlite_trust_build_wal_fixture(
     let keep_db: str = std.path.join(stage_dir, "wal.db.keep")
     let keep_log: str = std.path.join(stage_dir, "wal.db-wal.keep")
     try {
-        bsqlite_trust_copy_regular(wal_db, keep_db)?
-        bsqlite_trust_copy_regular(wal_log, keep_log)?
+        copy_regular_file(wal_db, keep_db, .Replace)?
+        copy_regular_file(wal_log, keep_log, .Replace)?
         let st = bsqlite_trust_require_regular(keep_log, "")?
         if st.len == 0u64 {
-            fail BsqliteTrustError.Runtime { message: "generated wal.db-wal is empty" }
+            fail ToolError.Runtime { message: "generated wal.db-wal is empty" }
         }
     } catch {
         err => {
@@ -173,7 +173,7 @@ priv fn bsqlite_trust_build_wal_fixture(
     let status = bsqlite_trust_wait_child(move child, BSQLITE_TRUST_GEN_TIMEOUT_SECS, "sqlite3 wal.db", watch)?
     if !(status is .Code { code: 0u8 }) {
         let detail: str = bsqlite_trust_read_stderr_detail(err_path)
-        fail bsqlite_trust_exit_error("sqlite3 wal.db", status, detail)
+        fail exit_error("sqlite3 wal.db", status, detail)
     }
 }
 
@@ -191,21 +191,21 @@ priv enum BsqliteTrustOracleMode {
 
 priv fn bsqlite_trust_run_gen_oracle(out_arg: str, scope: BsqliteTrustGenScope) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     if out_arg.is_empty() {
         fail .Usage { message: "OUT_DIR must not be empty" }
     }
-    let sqlite_bin: str = bsqlite_trust_resolve_tool("sqlite3", "sqlite3")?
+    let sqlite_bin: str = resolve_tool("sqlite3", "sqlite3", std.path.host_flavor(), .BinaryOnly)?
     bsqlite_trust_ensure_real_dir(out_arg)?
     let out_dir: str = std.sys.Fs.resolve(out_arg) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve $out_arg: $kind" },
     }
 
-    let watch = bsqlite_trust_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
 
-    let stage = bsqlite_trust_create_stage_in(out_dir, "bsqlite-gen")?
+    let stage = create_stage_dir(out_dir, "bsqlite-gen")?
     defer std.r#test.TempDir.close_quiet(move stage)
     let stage_dir: str = stage.path()
     let env: Vec<str> = bsqlite_trust_child_env(stage_dir)
@@ -236,20 +236,34 @@ priv fn bsqlite_trust_run_gen_oracle(out_arg: str, scope: BsqliteTrustGenScope) 
     let dst_edge: str = std.path.join(out_dir, "edge.db")
     let dst_wal_db: str = std.path.join(out_dir, "wal.db")
     let dst_wal_log: str = std.path.join(out_dir, "wal.db-wal")
-    let dst_wal_shm: str = std.path.join(out_dir, "wal.db-shm")
-    let dst_keep_db: str = std.path.join(out_dir, "wal.db.keep")
-    let dst_keep_log: str = std.path.join(out_dir, "wal.db-wal.keep")
     let dst_bench: str = std.path.join(out_dir, "bench.db")
-
-    for slot in [dst_edge.clone(), dst_wal_db.clone(), dst_wal_log.clone(), dst_wal_shm.clone(), dst_keep_db.clone(), dst_keep_log.clone()] {
-        bsqlite_trust_check_replaceable_file(slot)?
+    let stale_slots: Vec<str> = [
+        std.path.join(out_dir, "edge.db-wal"),
+        std.path.join(out_dir, "edge.db-shm"),
+        std.path.join(out_dir, "edge.db-journal"),
+        std.path.join(out_dir, "wal.db-shm"),
+        std.path.join(out_dir, "wal.db-journal"),
+        std.path.join(out_dir, "wal.db.keep"),
+        std.path.join(out_dir, "wal.db-wal.keep"),
+    ]
+    if big {
+        stale_slots.push(std.path.join(out_dir, "bench.db-wal"))
+        stale_slots.push(std.path.join(out_dir, "bench.db-shm"))
+        stale_slots.push(std.path.join(out_dir, "bench.db-journal"))
     }
-    if big { bsqlite_trust_check_replaceable_file(dst_bench)? }
 
-    bsqlite_trust_check_signal(watch)?
-    bsqlite_trust_remove_if_present(dst_wal_shm)?
-    bsqlite_trust_remove_if_present(dst_keep_db)?
-    bsqlite_trust_remove_if_present(dst_keep_log)?
+    for slot in [dst_edge.clone(), dst_wal_db.clone(), dst_wal_log.clone()] {
+        require_regular_or_absent(slot)?
+    }
+    if big { require_regular_or_absent(dst_bench)? }
+    for slot in stale_slots {
+        require_regular_or_absent(slot)?
+    }
+
+    check_signal(watch)?
+    for slot in stale_slots {
+        bsqlite_trust_remove_if_present(slot)?
+    }
     bsqlite_trust_rename(stage_edge, dst_edge)?
     bsqlite_trust_rename(std.path.join(stage_dir, "wal.db.keep"), dst_wal_db)?
     bsqlite_trust_rename(std.path.join(stage_dir, "wal.db-wal.keep"), dst_wal_log)?
@@ -260,29 +274,20 @@ priv fn bsqlite_trust_run_gen_oracle(out_arg: str, scope: BsqliteTrustGenScope) 
     0u8
 }
 
-priv fn bsqlite_trust_parse_uint(s: str) -> Option<u64> {
-    if s.is_empty() { return .None }
-    let v: u64 = 0u64
-    for i in 0u64..s.len() {
-        let b: u8 = s.byte(i)
-        if !std.text.is_ascii_digit(b) { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if v > (std.u64.MAX - d) / 10u64 { return .None }
-        v = v * 10u64 + d
-    }
-    .Some(v)
-}
-
 /// Returns the `sqlite3` CLI flags for unescaped tab-separated output on `version_output`.
 /// SQLite 3.52+ enables list-mode escaping unless `--escape off` is passed.
 priv fn bsqlite_trust_sqlite_list_args(version_output: str, null_dev: str) -> Vec<str> {
     let first: str = bsqlite_trust_strip_trailing_eol(version_output)
-    let tokens: Vec<str> = bsqlite_trust_split_ascii_ws(first)
+    let tokens: Vec<str> = if first.contains("\n") || first.contains("\r") || first.contains("\u{c}") {
+        []
+    } else {
+        std.text.split_whitespace(first)
+    }
     let needs_escape_off: bool = if tokens.len() > 0u64 {
         let parts: Vec<str> = tokens[0u64].split(".")
         if parts.len() >= 2u64 {
-            match (bsqlite_trust_parse_uint(parts[0u64]), bsqlite_trust_parse_uint(parts[1u64])) {
-                (.Some(maj), .Some(min)) => maj > 3u64 || (maj == 3u64 && min >= 52u64),
+            match (ci_parse_u64(parts[0u64]), ci_parse_u64(parts[1u64])) {
+                (.Ok(maj), .Ok(min)) => maj > 3u64 || (maj == 3u64 && min >= 52u64),
                 _ => false,
             }
         } else {
@@ -325,18 +330,18 @@ priv fn bsqlite_trust_run_oracle(
     queries_arg: Option<str>,
 ) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let wal: bool = mode is .Wal
     let db_wal: str = "${db_arg}-wal"
     if wal {
-        let wal_st = bsqlite_trust_lstat_optional(db_wal)?
+        let wal_st = lstat_optional(db_wal)?
         if !(wal_st is .Some(st) && (st.kind is .File) && st.len > 0u64) {
             fail .Usage { message: "missing WAL: $db_wal" }
         }
     }
     let _ = bsqlite_trust_require_regular(db_arg, "")?
-    let has_wal: bool = match bsqlite_trust_lstat_optional(db_wal)? {
+    let has_wal: bool = match lstat_optional(db_wal)? {
         .Some(st) => {
             if !(st.kind is .File) {
                 fail .Runtime { message: "expected a regular file: $db_wal" }
@@ -356,13 +361,14 @@ priv fn bsqlite_trust_run_oracle(
     }
     let queries_text: str = bsqlite_trust_read_utf8(queries_path, BSQLITE_TRUST_QUERIES_MAX_BYTES, "queries")?
 
-    let bsqlite_bin: str = bsqlite_trust_resolve_tool(bsqlite_arg, "bsqlite")?
-    let sqlite_bin: str = bsqlite_trust_resolve_tool("sqlite3", "sqlite3")?
+    let flavor = std.path.host_flavor()
+    let bsqlite_bin: str = resolve_tool(bsqlite_arg, "bsqlite", flavor, .BinaryOnly)?
+    let sqlite_bin: str = resolve_tool("sqlite3", "sqlite3", flavor, .BinaryOnly)?
 
-    let watch = bsqlite_trust_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
 
-    let stage = bsqlite_trust_create_temp_stage("bsqlite-oracle")?
+    let stage = create_stage_dir(resolve_tmp_root()?, "bsqlite-oracle")?
     defer std.r#test.TempDir.close_quiet(move stage)
     let tmp: str = stage.path()
     let env: Vec<str> = bsqlite_trust_child_env(tmp)
@@ -374,7 +380,7 @@ priv fn bsqlite_trust_run_oracle(
     )?
     if !(ver_status is .Code { code: 0u8 }) {
         let detail: str = bsqlite_trust_read_stderr_detail(ver_err)
-        fail bsqlite_trust_exit_error("sqlite3 -version", ver_status, detail)
+        fail exit_error("sqlite3 -version", ver_status, detail)
     }
     let base_args: Vec<str> = bsqlite_trust_sqlite_list_args(
         std.text.from_utf8_lossy(ver_raw.view_of()),
@@ -408,9 +414,9 @@ priv fn bsqlite_trust_run_oracle(
             bsqlite_trust_remove_if_present("${copy_db}-wal")?
             bsqlite_trust_remove_if_present("${copy_db}-shm")?
             bsqlite_trust_remove_if_present("${copy_db}-journal")?
-            bsqlite_trust_copy_regular(db_arg, copy_db)?
+            copy_regular_file(db_arg, copy_db, .Replace)?
             if has_wal {
-                bsqlite_trust_copy_regular(db_wal, "${copy_db}-wal")?
+                copy_regular_file(db_wal, "${copy_db}-wal", .Replace)?
             }
         }
 
@@ -440,11 +446,11 @@ priv fn bsqlite_trust_run_oracle(
             if !(wal_cmp is .Equal) {
                 fail .Runtime { message: bsqlite_trust_format_compare(db_wal, mine_wal, wal_cmp) }
             }
-        } else if bsqlite_trust_lstat_optional(mine_wal)? is .Some(_) {
+        } else if lstat_optional(mine_wal)? is .Some(_) {
             fail .Runtime { message: "bsqlite created unexpected sidecar: $mine_wal" }
         }
         for sidecar in ["${mine_db}-shm", "${mine_db}-journal"] {
-            if bsqlite_trust_lstat_optional(sidecar)? is .Some(_) {
+            if lstat_optional(sidecar)? is .Some(_) {
                 fail .Runtime { message: "bsqlite created unexpected sidecar: $sidecar" }
             }
         }

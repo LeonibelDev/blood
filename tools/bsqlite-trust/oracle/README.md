@@ -9,3 +9,6 @@ so an accidental write, checkpoint, or stray sidecar fails the run.
 SQLite checkpoints a WAL when the last connection closes. The generator prevents that by keeping
 the writer's `sqlite3` connection open on stdin until it writes a readiness marker, copying
 `wal.db` and `wal.db-wal` while the connection stays open, and then closing stdin.
+
+Output directories, input databases, and sidecar paths must be regular non-symlink entries;
+child processes run with a minimal environment (so `LD_LIBRARY_PATH` is not forwarded).

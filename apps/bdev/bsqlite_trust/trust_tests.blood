@@ -104,31 +104,31 @@ test "bsqlite-trust sqlite.pin validation and exact version token matching" {
     assert bsqlite_trust_pin_zip_name(pin) == "sqlite-amalgamation-3550000.zip"
     assert bsqlite_trust_pin_zip_url(pin) == "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
 
-    // Empty fields are rejected.
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("", "sqlite-amalgamation-3550000", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-amalgamation-3550000", "", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-amalgamation-3550000", "2026", "", h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-amalgamation-3550000", "2026", h1, "", h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-amalgamation-3550000", "2026", h1, h2, ""))) is .Err(_)
-
-    // Missing, duplicate, unknown, and malformed lines are rejected.
-    assert (try bsqlite_trust_parse_pin("SQLITE_VERSION=3.55.0\n")) is .Err(_)
-    assert (try bsqlite_trust_parse_pin("${good_text}SQLITE_YEAR=2026\n")) is .Err(_)
-    assert (try bsqlite_trust_parse_pin("${good_text}EXTRA=1\n")) is .Err(_)
-    assert (try bsqlite_trust_parse_pin("${good_text}NO_EQUALS\n")) is .Err(_)
-
-    // Invalid version, year, amalgamation, and digest formats are rejected.
+    // Empty, missing, duplicate, unknown, malformed, and invalid-format pins are rejected.
     let upper: str = "C3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
     let short_hex: str = "c63252be05c68d55"
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3..0", "sqlite-a", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "../x", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "a/b", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "-flag", "2026", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-a", "26", h1, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-a", "2026", upper, h2, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-a", "2026", h1, short_hex, h3))) is .Err(_)
-    assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text("3.55.0", "sqlite-a", "2026", h1, h2, short_hex))) is .Err(_)
+    let bad_fields: Vec<(str, str, str, str, str, str)> = [
+        ("", "sqlite-a", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", "", h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", h1.clone(), "", h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", h1.clone(), h2.clone(), ""),
+        ("3..0", "sqlite-a", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "../x", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "a/b", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "-flag", "2026", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "26", h1.clone(), h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", upper, h2.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", h1.clone(), short_hex.clone(), h3.clone()),
+        ("3.55.0", "sqlite-a", "2026", h1.clone(), h2.clone(), short_hex.clone()),
+    ]
+    for (v, a, y, z, c, s) in bad_fields {
+        assert (try bsqlite_trust_parse_pin(bsqlite_trust_test_pin_text(v, a, y, z, c, s))) is .Err(_)
+    }
+    for raw in ["SQLITE_VERSION=3.55.0\n", "${good_text}SQLITE_YEAR=2026\n", "${good_text}EXTRA=1\n", "${good_text}NO_EQUALS\n"] {
+        assert (try bsqlite_trust_parse_pin(raw)) is .Err(_)
+    }
 
     // Exact token 1 (version) and token 4 (source ID) matching.
     assert bsqlite_trust_version_matches("3.55.0 2026-10-01 12:00:00 $h3 (64-bit)\n", pin)
@@ -139,6 +139,7 @@ test "bsqlite-trust sqlite.pin validation and exact version token matching" {
     assert !bsqlite_trust_version_matches("3.55.0 2026-10-01 12:00:00 other $h3\n", pin)
     assert !bsqlite_trust_version_matches("3.55.00 2026-10-01 12:00:00 $h3\n", pin)
     assert !bsqlite_trust_version_matches("3.55.0 2026-10-01 12:00:00 $h3\nextra\n", pin)
+    assert !bsqlite_trust_version_matches("3.55.0\u{c}2026-10-01 12:00:00 $h3\n", pin)
 
     let empty_sid = BsqliteTrustPin {
         version: "3.55.0",
@@ -151,25 +152,7 @@ test "bsqlite-trust sqlite.pin validation and exact version token matching" {
     assert !bsqlite_trust_version_matches("3.55.0 2026-10-01 12:00:00 $h3", empty_sid)
 }
 
-test "bsqlite-trust curl args, list args, sync helpers, and env filter" {
-    let curl_args: Vec<str> = bsqlite_trust_curl_args("/tmp/part.zip", "https://sqlite.org/2026/a.zip")
-    let want_curl: Vec<str> = [
-        "-q",
-        "--proto", "=https",
-        "--proto-redir", "=https",
-        "--tlsv1.2",
-        "--max-redirs", "5",
-        "--connect-timeout", "30",
-        "--max-time", "600",
-        "-fsSLg",
-        "--retry", "3",
-        "--retry-delay", "2",
-        "-o", "/tmp/part.zip",
-        "--",
-        "https://sqlite.org/2026/a.zip",
-    ]
-    assert curl_args == want_curl
-
+test "bsqlite-trust list args, sync helpers, and env filter" {
     let old_args = bsqlite_trust_sqlite_list_args("3.45.1 2024-01-30 16:01:20 abc\n", "/dev/null")
     assert old_args == ["-init", "/dev/null", "-batch", "-noheader", "-separator", "\t"]
     let new_args = bsqlite_trust_sqlite_list_args("3.52.0 2026-01-01 00:00:00 abc\n", "/dev/null")
@@ -231,8 +214,10 @@ test "bsqlite-trust streaming hash and byte comparison" {
         std.sys.write_text(b, "ab\ncd")?
         std.sys.write_text(c, "ab\nxd")?
 
-        assert bsqlite_trust_hash_file_hex(a, .Sha256)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        assert bsqlite_trust_hash_file_hex(a, .Sha3_256)? == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        let chunk = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
+        assert hash_file_hex(a, .Sha256, .Some(3u64), mut chunk)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert hash_file_hex(a, .Sha3_256, .None, mut chunk)? == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        assert (try hash_file_hex(a, .Sha256, .Some(2u64), mut chunk)) is .Err(_)
 
         assert bsqlite_trust_compare_files(a, a)? is .Equal
         assert bsqlite_trust_compare_files(b, c)? == .Differ { byte_pos: 4u64, line_num: 2u64 }
@@ -243,7 +228,7 @@ test "bsqlite-trust streaming hash and byte comparison" {
         if !(std.os.target() is .Windows | .Wasm) {
             let link: str = std.path.join(dir, "link")
             std.sys.Fs.symlink(a, link)?
-            assert (try bsqlite_trust_hash_file_hex(link, .Sha256)) is .Err(_)
+            assert (try hash_file_hex(link, .Sha256, .None, mut chunk)) is .Err(_)
             assert (try bsqlite_trust_compare_files(a, link)) is .Err(_)
             assert (try bsqlite_trust_read_utf8(link, 64u64, "link")) is .Err(_)
         }
@@ -382,14 +367,14 @@ test "bsqlite-trust fetch-oracle stubbed download, digest check, and skip-rebuil
             assert bsqlite_trust_dispatch(["fetch-oracle", "--repo", repo.clone()]) == 0u8
             assert bsqlite_trust_test_count_lines(ar_log)? == 4u64
 
-            // 8. Link at libsqlite3.a triggers rebuild and replaces the link without touching target.
+            // 8. Link at libsqlite3.a is not reused and is rejected without touching the target.
             let lib_target: str = std.path.join(state, "ext.a")
             std.sys.write_text(lib_target, "archive-bytes-ok")?
             std.sys.Fs.remove(lib_path)?
             std.sys.Fs.symlink(lib_target, lib_path)?
-            assert bsqlite_trust_dispatch(["fetch-oracle", "--repo", repo.clone()]) == 0u8
-            assert bsqlite_trust_test_count_lines(ar_log)? == 5u64
-            assert std.sys.Fs.lstat(lib_path)?.kind is .File
+            assert bsqlite_trust_dispatch(["fetch-oracle", "--repo", repo.clone()]) == 2u8
+            assert bsqlite_trust_test_count_lines(ar_log)? == 4u64
+            assert std.sys.Fs.lstat(lib_path)?.kind is .Symlink
             assert std.sys.Fs.read_text(lib_target)? == "archive-bytes-ok"
             assert bsqlite_trust_test_count_lines(curl_log)? == 2u64
         }
@@ -458,6 +443,100 @@ test "bsqlite-trust oracle and --wal stubbed comparison and sidecar checks" {
             std.sys.write_text(qfile, "SHM\n")?
             assert bsqlite_trust_dispatch(["oracle", bsq_bin.clone(), db.clone(), qfile.clone()]) == 1u8
             assert std.sys.Fs.list(scratch)?.len() == 0u64
+        }
+    }
+}
+
+test "bsqlite-trust sync operand resolves relative to cwd and never PATH" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-sync-path")?
+        defer tmp.close_quiet()
+        let base: str = std.sys.Fs.resolve(tmp.path())?
+        let local_dir: str = std.path.join(base, "local")
+        let empty_dir: str = std.path.join(base, "empty")
+        let path_dir: str = std.path.join(base, "pathbin")
+        std.sys.Fs.create_dir(local_dir)?
+        std.sys.Fs.create_dir(empty_dir)?
+        std.sys.Fs.create_dir(path_dir)?
+
+        let local_bin: str = std.path.join(local_dir, "bsqlite")
+        let path_bin: str = std.path.join(path_dir, "bsqlite")
+        bsqlite_trust_test_write_mode(local_bin, "#!/bin/sh\necho local\n", 0o700u32)?
+        bsqlite_trust_test_write_mode(path_bin, "#!/bin/sh\necho path\n", 0o700u32)?
+
+        let env = std.sys.EnvMap.from([("PATH", "$path_dir:/usr/bin:/bin")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let got: str = bsqlite_trust_resolve_exec_path("bsqlite", local_dir, "bsqlite")?
+            assert got == local_bin
+            let got_rel: str = bsqlite_trust_resolve_exec_path("./bsqlite", local_dir, "bsqlite")?
+            assert got_rel == local_bin
+            let got_abs: str = bsqlite_trust_resolve_exec_path(path_bin, local_dir, "bsqlite")?
+            assert got_abs == path_bin
+            // Bare name absent from cwd must fail even when PATH provides one.
+            assert (try bsqlite_trust_resolve_exec_path("bsqlite", empty_dir, "bsqlite")) is .Err(_)
+            assert (try bsqlite_trust_resolve_exec_path("", local_dir, "bsqlite")) is .Err(_)
+        }
+    }
+}
+
+test "bsqlite-trust gen-oracle copies WAL while open and clears stale sidecars" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-gen")?
+        defer tmp.close_quiet()
+        let base: str = tmp.path()
+        let stubs: str = std.path.join(base, "stubs")
+        let out_dir: str = std.path.join(base, "out")
+        std.sys.Fs.create_dir(stubs)?
+        std.sys.Fs.create_dir(out_dir)?
+
+        // Stub sqlite3: for wal.db, creates wal.db + wal.db-wal and signals ready, then
+        // blocks until stdin EOF and deletes wal.db-wal to mimic checkpoint-on-close.
+        let sq_stub: str = "#!/bin/sh\nset -eu\n"
+        sq_stub.push("for last in \"$$@\"; do :; done\n")
+        sq_stub.push("if [ \"$$last\" = \"wal.db\" ]; then\n")
+        sq_stub.push("  while IFS= read -r line; do [ \"$$line\" = \"SELECT 1;\" ] && break; done\n")
+        sq_stub.push("  printf 'wal-db-v2' > wal.db\n")
+        sq_stub.push("  printf 'wal-log-v2' > wal.db-wal\n")
+        sq_stub.push("  printf '1\\n' > ready\n")
+        sq_stub.push("  cat >/dev/null\n")
+        sq_stub.push("  rm -f wal.db-wal\n")
+        sq_stub.push("  exit 0\n")
+        sq_stub.push("fi\n")
+        sq_stub.push("cat >/dev/null\n")
+        sq_stub.push("printf 'fresh:%s' \"$$(basename -- \"$$last\")\" > \"$$last\"\n")
+        bsqlite_trust_test_write_mode(std.path.join(stubs, "sqlite3"), sq_stub, 0o700u32)?
+
+        let stale_names: Vec<str> = [
+            "edge.db-wal", "edge.db-shm", "edge.db-journal",
+            "wal.db-shm", "wal.db-journal", "wal.db.keep", "wal.db-wal.keep",
+            "bench.db-wal", "bench.db-shm", "bench.db-journal",
+        ]
+        std.sys.write_text(std.path.join(out_dir, "edge.db"), "old-edge")?
+        for name in stale_names {
+            std.sys.write_text(std.path.join(out_dir, name), "stale")?
+        }
+
+        let env = std.sys.EnvMap.from([("PATH", "$stubs:/usr/bin:/bin")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert bsqlite_trust_dispatch(["gen-oracle", "--big", out_dir.clone()]) == 0u8
+            assert std.sys.Fs.read_text(std.path.join(out_dir, "edge.db"))? == "fresh:edge.db"
+            assert std.sys.Fs.read_text(std.path.join(out_dir, "bench.db"))? == "fresh:bench.db"
+            assert std.sys.Fs.read_text(std.path.join(out_dir, "wal.db"))? == "wal-db-v2"
+            assert std.sys.Fs.read_text(std.path.join(out_dir, "wal.db-wal"))? == "wal-log-v2"
+            for name in stale_names {
+                assert !std.sys.Fs.exists(std.path.join(out_dir, name))?
+            }
+
+            // A symlink at a stale sidecar slot is rejected before replacing edge.db.
+            let target: str = std.path.join(base, "outside")
+            std.sys.write_text(target, "keep")?
+            std.sys.write_text(std.path.join(out_dir, "edge.db"), "prev-edge")?
+            std.sys.Fs.symlink(target, std.path.join(out_dir, "edge.db-wal"))?
+            assert bsqlite_trust_dispatch(["gen-oracle", out_dir.clone()]) != 0u8
+            assert std.sys.Fs.read_text(std.path.join(out_dir, "edge.db"))? == "prev-edge"
+            assert std.sys.Fs.read_text(target)? == "keep"
         }
     }
 }

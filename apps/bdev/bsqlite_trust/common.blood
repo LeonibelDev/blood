@@ -1,4 +1,4 @@
-/// Shared pin parsing, bounded no-follow file I/O, hashing, environment filtering, and
+/// Shared pin parsing, bounded no-follow file I/O, environment filtering, and
 /// signal-aware subprocess execution for `blood-dev bsqlite-trust`.
 namespace bdev
 
@@ -12,7 +12,6 @@ priv const BSQLITE_TRUST_TRACE_MAX_BYTES: u64 = 67_108_864u64
 priv const BSQLITE_TRUST_CAPTURE_MAX_BYTES: u64 = 1_048_576u64
 priv const BSQLITE_TRUST_PREVIEW_MAX_BYTES: u64 = 65_536u64
 priv const BSQLITE_TRUST_HASH_MAX_BYTES: u64 = 536_870_912u64
-priv const BSQLITE_TRUST_CHUNK_BYTES: u64 = 65_536u64
 priv const BSQLITE_TRUST_PRIVATE_DIR_MODE: u32 = 0o700u32
 priv const BSQLITE_TRUST_POLL_NS: u64 = 100_000_000u64
 priv const BSQLITE_TRUST_SEC_NS: u64 = 1_000_000_000u64
@@ -35,18 +34,6 @@ priv const BSQLITE_TRUST_KEPT_ENV_KEYS: [str; 15] = [
     "TZ",
 ]
 
-priv enum BsqliteTrustError {
-    Usage { message: str },
-    Runtime { message: str },
-    Interrupted { sig: std.sys.Signal },
-}
-
-@derive(Copy, Eq)
-priv enum BsqliteTrustDigest {
-    Sha256,
-    Sha3_256,
-}
-
 @derive(Eq)
 priv enum BsqliteTrustCompare {
     Equal,
@@ -63,17 +50,6 @@ priv struct BsqliteTrustPin {
     priv zip_sha256: str,
     priv sqlite_c_sha3: str,
     priv source_id: str,
-}
-
-priv fn bsqlite_trust_is_lower_hex_64(s: str) -> bool {
-    if s.len() != 64u64 { return false }
-    for i in 0u64..64u64 {
-        let b: u8 = s.byte(i)
-        let is_digit: bool = b >= '0' && b <= '9'
-        let is_hex: bool = b >= 'a' && b <= 'f'
-        if !is_digit && !is_hex { return false }
-    }
-    true
 }
 
 priv fn bsqlite_trust_is_version(s: str) -> bool {
@@ -140,7 +116,7 @@ priv fn bsqlite_trust_assign_pin_field(
     mut slot: Option<str>,
     key: str,
     val: str,
-) fails { BsqliteTrustError } {
+) fails { ToolError } {
     if slot is .Some(_) {
         fail .Runtime { message: "duplicate $key in sqlite.pin" }
     }
@@ -151,7 +127,7 @@ priv fn bsqlite_trust_assign_pin_field(
 }
 
 /// Parses and validates all six `KEY=VALUE` entries of `sqlite.pin` without invoking a shell.
-priv fn bsqlite_trust_parse_pin(text: str) -> BsqliteTrustPin fails { BsqliteTrustError } {
+priv fn bsqlite_trust_parse_pin(text: str) -> BsqliteTrustPin fails { ToolError } {
     let version: Option<str> = .None
     let amalgamation: Option<str> = .None
     let year: Option<str> = .None
@@ -196,13 +172,13 @@ priv fn bsqlite_trust_parse_pin(text: str) -> BsqliteTrustPin fails { BsqliteTru
     if !bsqlite_trust_is_year(y) {
         fail .Runtime { message: "invalid SQLITE_YEAR in sqlite.pin: $y" }
     }
-    if !bsqlite_trust_is_lower_hex_64(zs) {
+    if !ci_is_lower_hex_len(zs, 64u64) {
         fail .Runtime { message: "SQLITE_ZIP_SHA256 in sqlite.pin must be 64 lowercase hex chars" }
     }
-    if !bsqlite_trust_is_lower_hex_64(cs) {
+    if !ci_is_lower_hex_len(cs, 64u64) {
         fail .Runtime { message: "SQLITE_C_SHA3 in sqlite.pin must be 64 lowercase hex chars" }
     }
-    if !bsqlite_trust_is_lower_hex_64(sid) {
+    if !ci_is_lower_hex_len(sid, 64u64) {
         fail .Runtime { message: "SQLITE_SOURCE_ID in sqlite.pin must be 64 lowercase hex chars" }
     }
     BsqliteTrustPin {
@@ -223,27 +199,16 @@ priv fn bsqlite_trust_pin_zip_url(pin: BsqliteTrustPin) -> str {
     "https://sqlite.org/${pin.year}/${pin.amalgamation}.zip"
 }
 
-priv fn bsqlite_trust_split_ascii_ws(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n: u64 = line.len()
-    let i: u64 = 0u64
-    while i < n {
-        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
-        let start: u64 = i
-        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1u64 }
-        if i > start { out.push(line[start..i].clone()) }
-    }
-    out
-}
-
 /// Checks `sqlite3 -version` as a single line whose exact field 1 and field 4 tokens match `pin`.
 priv fn bsqlite_trust_version_matches(output: str, pin: BsqliteTrustPin) -> bool {
-    if !bsqlite_trust_is_version(pin.version) || !bsqlite_trust_is_lower_hex_64(pin.source_id) {
+    if !bsqlite_trust_is_version(pin.version) || !ci_is_lower_hex_len(pin.source_id, 64u64) {
         return false
     }
     let line: str = bsqlite_trust_strip_trailing_eol(output)
-    if line.is_empty() || line.contains("\n") || line.contains("\r") { return false }
-    let tokens: Vec<str> = bsqlite_trust_split_ascii_ws(line)
+    if line.is_empty() || line.contains("\n") || line.contains("\r") || line.contains("\u{c}") {
+        return false
+    }
+    let tokens: Vec<str> = std.text.split_whitespace(line)
     tokens.len() >= 4u64 && tokens[0u64] == pin.version && tokens[3u64] == pin.source_id
 }
 
@@ -251,22 +216,15 @@ priv fn bsqlite_trust_null_device() -> str {
     if std.os.windows() { "NUL" } else { "/dev/null" }
 }
 
-priv fn bsqlite_trust_write_stdout(text: str) needs { std.sys.Stdio } fails { BsqliteTrustError } {
+priv fn bsqlite_trust_write_stdout(text: str) needs { std.sys.Stdio } fails { ToolError } {
     let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot write stdout: $kind" },
     }
 }
 
-priv fn bsqlite_trust_env_strict(name: str) -> str needs { std.sys.Env } fails { BsqliteTrustError } {
-    let got = std.sys.Env.var_strict(name) catch {
-        std.Malformed { .. } => fail .Usage { message: "environment variable $name is not valid UTF-8" },
-    }
-    got ?? ""
-}
-
 priv fn bsqlite_trust_discover_repo(repo_arg: Option<str>) -> str
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let call_dir: str = std.sys.Fs.resolve(".") catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve current directory: $kind" },
@@ -278,46 +236,16 @@ priv fn bsqlite_trust_discover_repo(repo_arg: Option<str>) -> str
 
 priv fn bsqlite_trust_read_pin(repo_root: str) -> BsqliteTrustPin
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let path: str = std.path.join(repo_root, BSQLITE_TRUST_PIN_REL)
     let text: str = bsqlite_trust_read_utf8(path, BSQLITE_TRUST_PIN_MAX_BYTES, "sqlite.pin")?
     bsqlite_trust_parse_pin(text)?
 }
 
-priv fn bsqlite_trust_lstat_optional(path: str) -> Option<std.sys.Stat>
-    needs { std.sys.Fs }
-    fails { BsqliteTrustError }
-{
-    let st = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .None,
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot stat $path: $kind" },
-    }
-    .Some(st)
-}
-
-priv fn bsqlite_trust_strip_trailing_sep(path: str) -> str {
-    let end: u64 = path.len()
-    let win: bool = std.os.windows()
-    loop {
-        if end <= 1u64 { break }
-        let last: u8 = path.byte(end - 1u64)
-        if last == '/' || (win && last == '\\') {
-            if win && end == 3u64 && path.byte(1u64) == ':' { break }
-            end -= 1u64
-        } else if end >= 2u64 && last == '.' && (path.byte(end - 2u64) == '/' || (win && path.byte(end - 2u64) == '\\')) {
-            end -= 2u64
-            if end == 0u64 { return "/" }
-        } else {
-            break
-        }
-    }
-    path[0u64..end].clone()
-}
-
-priv fn bsqlite_trust_ensure_real_dir(raw_path: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
-    let path: str = bsqlite_trust_strip_trailing_sep(raw_path)
-    if bsqlite_trust_lstat_optional(path)? is .Some(st) {
+priv fn bsqlite_trust_ensure_real_dir(raw_path: str) needs { std.sys.Fs } fails { ToolError } {
+    let path: str = strip_trailing_sep(raw_path)
+    if lstat_optional(path)? is .Some(st) {
         if !(st.kind is .Dir) {
             fail .Runtime { message: "expected a real directory, not a link or file: $path" }
         }
@@ -326,7 +254,7 @@ priv fn bsqlite_trust_ensure_real_dir(raw_path: str) needs { std.sys.Fs } fails 
     std.sys.Fs.make_dir_all(path) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot create directory $path: $kind" },
     }
-    let after = bsqlite_trust_lstat_optional(path)?
+    let after = lstat_optional(path)?
     if !(after is .Some(st) && st.kind is .Dir) {
         fail .Runtime { message: "expected a real directory: $path" }
     }
@@ -334,9 +262,9 @@ priv fn bsqlite_trust_ensure_real_dir(raw_path: str) needs { std.sys.Fs } fails 
 
 priv fn bsqlite_trust_require_regular(path: str, missing_hint: str) -> std.sys.Stat
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
-    let .Some(st) = bsqlite_trust_lstat_optional(path)? else {
+    let .Some(st) = lstat_optional(path)? else {
         let suffix: str = if missing_hint.is_empty() { "" } else { " ($missing_hint)" }
         fail .Runtime { message: "missing $path$suffix" }
     }
@@ -346,44 +274,22 @@ priv fn bsqlite_trust_require_regular(path: str, missing_hint: str) -> std.sys.S
     st
 }
 
-/// Refuses a directory or special file at a destination slot that `rename` is about to replace.
-priv fn bsqlite_trust_check_replaceable_file(path: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
-    if bsqlite_trust_lstat_optional(path)? is .Some(st) {
-        if !(st.kind is .File | .Symlink) {
-            fail .Runtime { message: "refusing to replace non-file entry: $path" }
-        }
-    }
-}
-
-priv fn bsqlite_trust_remove_if_present(path: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
+priv fn bsqlite_trust_remove_if_present(path: str) needs { std.sys.Fs } fails { ToolError } {
     std.sys.Fs.remove(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return,
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot remove $path: $kind" },
     }
 }
 
-priv fn bsqlite_trust_rename(from: str, to: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
+priv fn bsqlite_trust_rename(from: str, to: str) needs { std.sys.Fs } fails { ToolError } {
     std.sys.Fs.rename(from, to) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot rename $from to $to: $kind" },
     }
 }
 
-priv fn bsqlite_trust_write_atomic(path: str, text: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
-    std.sys.Fs.write_atomic(path, text) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot write $path: $kind" },
-    }
-}
-
-priv fn bsqlite_trust_copy_regular(src: str, dst: str) needs { std.sys.Fs } fails { BsqliteTrustError } {
-    let copy_options = std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }
-    let _ = std.sys.Fs.copy_file_with(src, dst, copy_options) catch {
-        std.sys.IoError { kind, path } => fail .Runtime { message: "cannot copy $path: $kind" },
-    }
-}
-
 priv fn bsqlite_trust_read_utf8(path: str, max_bytes: u64, label: str) -> str
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     bdev_read_regular_utf8_nofollow(path, max_bytes) catch {
         BdevReadUtf8Error.Io { kind } => fail .Runtime { message: "cannot read $label ($path): $kind" },
@@ -393,7 +299,7 @@ priv fn bsqlite_trust_read_utf8(path: str, max_bytes: u64, label: str) -> str
 
 priv fn bsqlite_trust_read_bytes(path: str, max_bytes: u64, label: str) -> std.bytes.Bytes
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot read $label ($path): $kind" },
@@ -403,12 +309,12 @@ priv fn bsqlite_trust_read_bytes(path: str, max_bytes: u64, label: str) -> std.b
 /// Reads up to `max_bytes` from a regular file without following links, truncating longer files.
 priv fn bsqlite_trust_read_preview(path: str, max_bytes: u64) -> str
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
-    let (fd, _) = bsqlite_trust_open_regular_nofollow(path)?
+    let (fd, _) = open_regular_nofollow(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let out = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.with_capacity(BSQLITE_TRUST_CHUNK_BYTES)
+    let chunk = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
     while out.len() < max_bytes {
         chunk.clear()
         let n: u64 = std.sys.Fs.read_some(fd, mut chunk) catch {
@@ -425,82 +331,24 @@ priv fn bsqlite_trust_read_preview(path: str, max_bytes: u64) -> str
 
 priv fn bsqlite_trust_read_stderr_detail(path: str) -> str needs { std.sys.Fs } {
     bsqlite_trust_read_preview(path, BSQLITE_TRUST_PREVIEW_MAX_BYTES) catch {
-        BsqliteTrustError.Runtime { message } | BsqliteTrustError.Usage { message } => {
+        ToolError.Runtime { message } | ToolError.Usage { message } => {
             "(stderr unavailable: $message)"
         },
-        BsqliteTrustError.Interrupted { .. } => "(stderr unavailable: interrupted)",
-    }
-}
-
-priv fn bsqlite_trust_open_regular_nofollow(path: str) -> (std.os.Fd, std.sys.Stat)
-    needs { std.sys.Fs }
-    fails { BsqliteTrustError }
-{
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot open $path: $kind" },
-    }
-    let st_res = try std.sys.Fs.stat_fd(fd)
-    match st_res {
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                std.sys.Fs.close_quiet(move fd)
-                fail .Runtime { message: "expected a regular file: $path" }
-            }
-            (fd, st)
-        },
-        .Err(std.sys.IoError { kind, .. }) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail .Runtime { message: "cannot stat $path: $kind" }
-        },
-    }
-}
-
-/// Streams a regular file opened with `ReadNonBlockNoFollow` through SHA-256 or SHA3-256.
-priv fn bsqlite_trust_hash_file_hex(path: str, kind: BsqliteTrustDigest) -> str
-    needs { std.sys.Fs }
-    fails { BsqliteTrustError }
-{
-    let (fd, st) = bsqlite_trust_open_regular_nofollow(path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    if st.len > BSQLITE_TRUST_HASH_MAX_BYTES {
-        fail .Runtime { message: "file exceeds hash limit (${BSQLITE_TRUST_HASH_MAX_BYTES} bytes): $path" }
-    }
-    let chunk = std.bytes.Bytes.with_capacity(BSQLITE_TRUST_CHUNK_BYTES)
-    let total: u64 = 0u64
-    let sha2 = std.crypto.Sha256.new()
-    let sha3 = std.crypto.Sha3_256.new()
-    loop {
-        chunk.clear()
-        let n: u64 = std.sys.Fs.read_some(fd, mut chunk) catch {
-            std.sys.IoError { kind: ek, .. } => fail .Runtime { message: "cannot read $path: $ek" },
-        }
-        if n == 0u64 { break }
-        if chunk.len() > BSQLITE_TRUST_HASH_MAX_BYTES - total {
-            fail .Runtime { message: "file exceeds hash limit (${BSQLITE_TRUST_HASH_MAX_BYTES} bytes): $path" }
-        }
-        total += chunk.len()
-        match kind {
-            .Sha256 => sha2.update(chunk.view_of()),
-            .Sha3_256 => sha3.update(chunk.view_of()),
-        }
-    }
-    match kind {
-        .Sha256 => std.enc.hex_32(sha2.finish()),
-        .Sha3_256 => std.enc.hex_32(sha3.finish()),
+        ToolError.Interrupted { .. } => "(stderr unavailable: interrupted)",
     }
 }
 
 /// Compares two regular files byte for byte without following final links.
 priv fn bsqlite_trust_compare_files(left: str, right: str) -> BsqliteTrustCompare
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
-    let (lfd, _) = bsqlite_trust_open_regular_nofollow(left)?
+    let (lfd, _) = open_regular_nofollow(left)?
     defer std.sys.Fs.close_quiet(move lfd)
-    let (rfd, _) = bsqlite_trust_open_regular_nofollow(right)?
+    let (rfd, _) = open_regular_nofollow(right)?
     defer std.sys.Fs.close_quiet(move rfd)
-    let lbuf = std.bytes.Bytes.with_capacity(BSQLITE_TRUST_CHUNK_BYTES)
-    let rbuf = std.bytes.Bytes.with_capacity(BSQLITE_TRUST_CHUNK_BYTES)
+    let lbuf = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
+    let rbuf = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
     let lpos: u64 = 0u64
     let rpos: u64 = 0u64
     let byte_pos: u64 = 0u64
@@ -555,61 +403,21 @@ priv fn bsqlite_trust_format_compare(left: str, right: str, cmp: BsqliteTrustCom
     }
 }
 
-priv fn bsqlite_trust_create_stage_in(base: str, prefix: str) -> std.r#test.TempDir
-    needs { std.sys.Fs }
-    fails { BsqliteTrustError }
-{
-    std.r#test.TempDir.new_in(base, prefix) catch {
-        std.sys.IoError { kind: .Invalid, path } => {
-            fail .Usage { message: "invalid staging directory root ($path)" }
-        },
-        std.sys.IoError { kind, path } => {
-            fail .Runtime { message: "cannot create staging directory under $path: $kind" }
-        },
-    }
-}
-
-priv fn bsqlite_trust_create_temp_stage(prefix: str) -> std.r#test.TempDir
+/// Resolves an explicit executable operand relative to `cwd` without searching `PATH`.
+priv fn bsqlite_trust_resolve_exec_path(spec: str, cwd: str, label: str) -> str
     needs { std.sys.Env, std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
-    if std.path.host_flavor() is .Windows {
-        for name in std.path.WIN_TEMP_VARS {
-            let _ = bsqlite_trust_env_strict(name)?
-        }
+    if spec.is_empty() {
+        fail .Usage { message: "$label path must not be empty" }
+    }
+    let flavor = std.path.host_flavor()
+    let candidate: str = if std.path.is_abs_in(flavor, spec) {
+        spec.clone()
     } else {
-        let _ = bsqlite_trust_env_strict("TMPDIR")?
+        std.path.join_in(flavor, cwd, spec)
     }
-    let root: str = std.r#test.tmp_root() catch {
-        std.sys.IoError { kind: .Invalid, path } => {
-            fail .Usage { message: "invalid TMPDIR ($path): must be an absolute path without NUL" }
-        },
-        std.sys.IoError { kind, path } => {
-            fail .Runtime { message: "cannot use staging directory root $path: $kind" }
-        },
-    }
-    bsqlite_trust_create_stage_in(root, prefix)?
-}
-
-/// Resolves a bare command via `PATH` or an explicit path to an absolute executable path,
-/// keeping the final leaf name intact for multi-call binaries.
-priv fn bsqlite_trust_resolve_tool(spec: str, label: str) -> str
-    needs { std.sys.Env, std.sys.Fs }
-    fails { BsqliteTrustError }
-{
-    let has_sep: bool = spec.contains("/") || (std.os.windows() && spec.contains("\\"))
-    let found: str = std.sys.which(spec, .BinaryOnly) ?? {
-        let reason: str = if has_sep { "not found or not executable" } else { "not found on PATH" }
-        fail .Usage { message: "$label $reason: $spec" }
-    }
-    if !has_sep && std.path.is_abs(found) { return found }
-    let base: str = std.path.file_name(found) ?? fail .Usage { message: "$label not found: $spec" }
-    let parent_raw: str = std.path.parent(found) ?? "/"
-    let parent: str = if parent_raw.is_empty() { "." } else { parent_raw }
-    let dir_phys: str = std.sys.Fs.resolve(parent) catch {
-        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot resolve $label directory ($parent): $kind" },
-    }
-    std.path.join(dir_phys, base)
+    resolve_tool(candidate, label, flavor, .BinaryOnly)?
 }
 
 priv fn bsqlite_trust_filter_abs_path(raw: str, flavor: std.path.PathFlavor) -> str {
@@ -671,27 +479,6 @@ priv fn bsqlite_trust_child_env(tmp_dir: str) -> Vec<str> needs { std.sys.Env } 
     bsqlite_trust_filter_env(base.view_of(), tmp_dir, host_env_case(), std.path.host_flavor())
 }
 
-priv fn bsqlite_trust_open_signals() -> std.sys.SignalWatcher
-    needs { std.sys.Signals }
-    fails { BsqliteTrustError }
-{
-    open_interrupt_signals() catch {
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot watch interrupt signals: $kind" },
-    }
-}
-
-priv fn bsqlite_trust_check_signal(watch: std.sys.SignalWatcher)
-    needs { std.sys.Signals }
-    fails { BsqliteTrustError }
-{
-    let got = std.sys.Signals.try_recv(watch) catch {
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot poll interrupt signals: $kind" },
-    }
-    if got is .Some(sig) {
-        fail .Interrupted { sig }
-    }
-}
-
 priv fn bsqlite_trust_make_command(
     program: str,
     args: [str],
@@ -714,13 +501,13 @@ priv fn bsqlite_trust_wait_child(
     timeout_secs: u64,
     label: str,
     watch: std.sys.SignalWatcher,
-) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { BsqliteTrustError } {
+) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { ToolError } {
     loop {
         let step = try child.wait_within(BSQLITE_TRUST_POLL_NS)
         match step {
             .Ok(.Some(_)) => {
                 let done = try std.sys.IoChild.close_exit(move child)
-                bsqlite_trust_check_signal(watch)?
+                check_signal(watch)?
                 match done {
                     .Ok(status) => return status,
                     .Err(std.sys.IoError { kind, path }) => {
@@ -729,7 +516,7 @@ priv fn bsqlite_trust_wait_child(
                 }
             },
             .Ok(.None) => {
-                let sig_res = try bsqlite_trust_check_signal(watch)
+                let sig_res = try check_signal(watch)
                 if sig_res is .Err(err) {
                     std.sys.IoChild.abort(move child)
                     fail err
@@ -759,8 +546,8 @@ priv fn bsqlite_trust_run_child(
     timeout_secs: u64,
     label: str,
     watch: std.sys.SignalWatcher,
-) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { BsqliteTrustError } {
-    bsqlite_trust_check_signal(watch)?
+) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
     let cmd: std.sys.Command = bsqlite_trust_make_command(program, args, cwd, env, timeout_secs)
     let has_stdin: bool = stdin_bytes.len() > 0u64
     let spawn_options = std.sys.SpawnOptions {
@@ -797,16 +584,6 @@ priv fn bsqlite_trust_run_child(
     status
 }
 
-priv fn bsqlite_trust_exit_error(label: str, status: std.sys.Exit, detail: str) -> BsqliteTrustError {
-    let trimmed: str = detail.trim()
-    let suffix: str = if trimmed.is_empty() { "" } else { ": $trimmed" }
-    match status {
-        .Code { code } => .Runtime { message: "$label exited $code$suffix" },
-        .Signal { number } => .Runtime { message: "$label killed by signal $number$suffix" },
-        .Unknown => .Runtime { message: "$label ended with unknown status$suffix" },
-    }
-}
-
 priv fn bsqlite_trust_run_checked(
     program: str,
     args: [str],
@@ -818,14 +595,14 @@ priv fn bsqlite_trust_run_checked(
     timeout_secs: u64,
     label: str,
     watch: std.sys.SignalWatcher,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { BsqliteTrustError } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { ToolError } {
     let status = bsqlite_trust_run_child(
         program, args, cwd, env, stdin_bytes,
         stdout, .File { path: err_path.clone() }, timeout_secs, label, watch,
     )?
     if !(status is .Code { code: 0u8 }) {
         let detail: str = bsqlite_trust_read_stderr_detail(err_path)
-        fail bsqlite_trust_exit_error(label, status, detail)
+        fail exit_error(label, status, detail)
     }
 }
 
@@ -841,7 +618,7 @@ priv fn bsqlite_trust_run_capture(
     watch: std.sys.SignalWatcher,
 ) -> (std.sys.Exit, std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let status = bsqlite_trust_run_child(
         program, args, cwd, env, b"",
@@ -859,7 +636,7 @@ priv fn bsqlite_trust_check_sqlite_version(
     stage_dir: str,
     env: [str],
     watch: std.sys.SignalWatcher,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { BsqliteTrustError } {
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { ToolError } {
     let out_path: str = std.path.join(stage_dir, "sqlite-version.out")
     let err_path: str = std.path.join(stage_dir, "sqlite-version.err")
     let (status, raw) = bsqlite_trust_run_capture(
@@ -867,7 +644,7 @@ priv fn bsqlite_trust_check_sqlite_version(
     )?
     if !(status is .Code { code: 0u8 }) {
         let detail: str = bsqlite_trust_read_stderr_detail(err_path)
-        fail bsqlite_trust_exit_error("sqlite3 -version", status, detail)
+        fail exit_error("sqlite3 -version", status, detail)
     }
     let text: str = bsqlite_trust_strip_trailing_eol(std.text.from_utf8_lossy(raw.view_of()))
     if !bsqlite_trust_version_matches(text, pin) {

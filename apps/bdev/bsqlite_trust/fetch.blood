@@ -47,9 +47,9 @@ priv fn bsqlite_trust_format_versions(
 
 priv fn bsqlite_trust_is_regular_file(path: str) -> bool
     needs { std.sys.Fs }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
-    match bsqlite_trust_lstat_optional(path)? {
+    match lstat_optional(path)? {
         .Some(st) => st.kind is .File,
         .None => false,
     }
@@ -66,7 +66,7 @@ priv fn bsqlite_trust_verified_oracle(
     watch: std.sys.SignalWatcher,
 ) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let cli_path: str = std.path.join(oracle_dir, "sqlite3")
     let lib_path: str = std.path.join(oracle_dir, "libsqlite3.a")
@@ -74,7 +74,7 @@ priv fn bsqlite_trust_verified_oracle(
     let hdr_path: str = std.path.join(amalg_dir, "sqlite3.h")
     let versions_path: str = std.path.join(oracle_dir, "VERSIONS.txt")
 
-    let amalg_st = bsqlite_trust_lstat_optional(amalg_dir)?
+    let amalg_st = lstat_optional(amalg_dir)?
     if !(amalg_st is .Some(st) && st.kind is .Dir) { return .None }
     if !bsqlite_trust_is_regular_file(cli_path)? { return .None }
     if !bsqlite_trust_is_regular_file(lib_path)? { return .None }
@@ -85,16 +85,18 @@ priv fn bsqlite_trust_verified_oracle(
     let .Ok(existing) = (try bsqlite_trust_read_utf8(versions_path, BSQLITE_TRUST_VERSIONS_MAX_BYTES, "VERSIONS.txt")) else {
         return .None
     }
-    let .Ok(cli_sha) = (try bsqlite_trust_hash_file_hex(cli_path, .Sha256)) else { return .None }
-    let .Ok(lib_sha) = (try bsqlite_trust_hash_file_hex(lib_path, .Sha256)) else { return .None }
-    let .Ok(hdr_sha) = (try bsqlite_trust_hash_file_hex(hdr_path, .Sha256)) else { return .None }
+    let chunk = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
+    let limit: Option<u64> = .Some(BSQLITE_TRUST_HASH_MAX_BYTES)
+    let .Ok(cli_sha) = (try hash_file_hex(cli_path, .Sha256, limit, mut chunk)) else { return .None }
+    let .Ok(lib_sha) = (try hash_file_hex(lib_path, .Sha256, limit, mut chunk)) else { return .None }
+    let .Ok(hdr_sha) = (try hash_file_hex(hdr_path, .Sha256, limit, mut chunk)) else { return .None }
     let expected: str = bsqlite_trust_format_versions(pin, cli_sha, lib_sha, hdr_sha)
     if existing != expected { return .None }
 
     let ver_res = try bsqlite_trust_check_sqlite_version(cli_path, pin, stage_dir, env, watch)
     match ver_res {
         .Ok(_) => .Some(expected),
-        .Err(BsqliteTrustError.Interrupted { sig }) => fail .Interrupted { sig },
+        .Err(ToolError.Interrupted { sig }) => fail .Interrupted { sig },
         .Err(_) => .None,
     }
 }
@@ -107,26 +109,28 @@ priv fn bsqlite_trust_ensure_zip(
     watch: std.sys.SignalWatcher,
 ) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let zip_name: str = bsqlite_trust_pin_zip_name(pin)
     let zip_path: str = std.path.join(download_dir, zip_name)
-    if bsqlite_trust_lstat_optional(zip_path)? is .Some(st) {
+    let chunk = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
+    let limit: Option<u64> = .Some(BSQLITE_TRUST_HASH_MAX_BYTES)
+    if lstat_optional(zip_path)? is .Some(st) {
         if !(st.kind is .File) {
             fail .Runtime { message: "refusing non-regular archive path: $zip_path" }
         }
-        let got: str = bsqlite_trust_hash_file_hex(zip_path, .Sha256)?
+        let got: str = hash_file_hex(zip_path, .Sha256, limit, mut chunk)?
         if got != pin.zip_sha256 {
             fail .Runtime { message: "$zip_name SHA-256 mismatch: $got != ${pin.zip_sha256}" }
         }
         return zip_path
     }
 
-    let curl_bin: str = bsqlite_trust_resolve_tool("curl", "curl")?
+    let curl_bin: str = resolve_tool("curl", "curl", std.path.host_flavor(), .BinaryOnly)?
     let zip_url: str = bsqlite_trust_pin_zip_url(pin)
     bsqlite_trust_write_stdout("download $zip_url\n")?
 
-    let dl_stage = bsqlite_trust_create_stage_in(download_dir, "bsqlite-fetch")?
+    let dl_stage = create_stage_dir(download_dir, "bsqlite-fetch")?
     defer std.r#test.TempDir.close_quiet(move dl_stage)
     let dl_dir: str = dl_stage.path()
     let part: str = std.path.join(dl_dir, zip_name)
@@ -138,11 +142,11 @@ priv fn bsqlite_trust_ensure_zip(
         .Null, err_path, BSQLITE_TRUST_CURL_TIMEOUT_SECS, "curl", watch,
     )?
 
-    let got: str = bsqlite_trust_hash_file_hex(part, .Sha256)?
+    let got: str = hash_file_hex(part, .Sha256, limit, mut chunk)?
     if got != pin.zip_sha256 {
         fail .Runtime { message: "$zip_name SHA-256 mismatch: $got != ${pin.zip_sha256}" }
     }
-    if bsqlite_trust_lstat_optional(zip_path)? is .Some(st) && !(st.kind is .File) {
+    if lstat_optional(zip_path)? is .Some(st) && !(st.kind is .File) {
         fail .Runtime { message: "refusing non-regular archive path: $zip_path" }
     }
     bsqlite_trust_rename(part, zip_path)?
@@ -151,17 +155,12 @@ priv fn bsqlite_trust_ensure_zip(
 
 priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { BsqliteTrustError }
+    fails { ToolError }
 {
     let repo_root: str = bsqlite_trust_discover_repo(repo_arg)?
     let pin: BsqliteTrustPin = bsqlite_trust_read_pin(repo_root)?
 
-    let oracle_env: str = bsqlite_trust_env_strict("ORACLE_DIR")?
-    let oracle_raw: str = if oracle_env.is_empty() {
-        std.path.join(repo_root, "target/oracle")
-    } else {
-        oracle_env
-    }
+    let oracle_raw: str = opt_env_str("ORACLE_DIR")? ?? std.path.join(repo_root, "target/oracle")
     bsqlite_trust_ensure_real_dir(oracle_raw)?
     let oracle_dir: str = std.sys.Fs.resolve(oracle_raw) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve $oracle_raw: $kind" },
@@ -171,10 +170,10 @@ priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
     bsqlite_trust_ensure_real_dir(download_dir)?
     bsqlite_trust_ensure_real_dir(src_dir)?
 
-    let watch = bsqlite_trust_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
 
-    let stage = bsqlite_trust_create_stage_in(oracle_dir, "bsqlite-build")?
+    let stage = create_stage_dir(oracle_dir, "bsqlite-build")?
     defer std.r#test.TempDir.close_quiet(move stage)
     let stage_dir: str = stage.path()
     let env: Vec<str> = bsqlite_trust_child_env(stage_dir)
@@ -187,10 +186,18 @@ priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
         return 0u8
     }
 
+    let dst_cli: str = std.path.join(oracle_dir, "sqlite3")
+    let dst_lib: str = std.path.join(oracle_dir, "libsqlite3.a")
+    let dst_amalg: str = std.path.join(src_dir, pin.amalgamation)
+    require_regular_or_absent(versions_path)?
+    require_regular_or_absent(dst_lib)?
+    require_regular_or_absent(dst_cli)?
+
     let zip_path: str = bsqlite_trust_ensure_zip(download_dir, pin, watch)?
-    let unzip_bin: str = bsqlite_trust_resolve_tool("unzip", "unzip")?
-    let gcc_bin: str = bsqlite_trust_resolve_tool("gcc", "gcc")?
-    let ar_bin: str = bsqlite_trust_resolve_tool("ar", "ar")?
+    let flavor = std.path.host_flavor()
+    let unzip_bin: str = resolve_tool("unzip", "unzip", flavor, .BinaryOnly)?
+    let gcc_bin: str = resolve_tool("gcc", "gcc", flavor, .BinaryOnly)?
+    let ar_bin: str = resolve_tool("ar", "ar", flavor, .BinaryOnly)?
 
     let stage_src: str = std.path.join(stage_dir, "src")
     std.sys.Fs.create_dir_mode(stage_src, BSQLITE_TRUST_PRIVATE_DIR_MODE) catch {
@@ -203,7 +210,7 @@ priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
     )?
 
     let stage_amalg: str = std.path.join(stage_src, pin.amalgamation)
-    let amalg_st = bsqlite_trust_lstat_optional(stage_amalg)?
+    let amalg_st = lstat_optional(stage_amalg)?
     if !(amalg_st is .Some(st) && st.kind is .Dir) {
         fail .Runtime { message: "archive did not extract expected directory: ${pin.amalgamation}" }
     }
@@ -214,7 +221,9 @@ priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
     let _ = bsqlite_trust_require_regular(sqlite_h, "")?
     let _ = bsqlite_trust_require_regular(shell_c, "")?
 
-    let got_sha3: str = bsqlite_trust_hash_file_hex(sqlite_c, .Sha3_256)?
+    let chunk = std.bytes.Bytes.with_capacity(STAGE_CHUNK_BYTES)
+    let limit: Option<u64> = .Some(BSQLITE_TRUST_HASH_MAX_BYTES)
+    let got_sha3: str = hash_file_hex(sqlite_c, .Sha3_256, limit, mut chunk)?
     if got_sha3 != pin.sqlite_c_sha3 {
         fail .Runtime { message: "sqlite3.c SHA3-256 mismatch: $got_sha3 != ${pin.sqlite_c_sha3}" }
     }
@@ -243,21 +252,18 @@ priv fn bsqlite_trust_run_fetch_oracle(repo_arg: Option<str>) -> u8
     )?
 
     let _ = bsqlite_trust_check_sqlite_version(stage_cli, pin, stage_dir, env.view_of(), watch)?
-    let cli_sha: str = bsqlite_trust_hash_file_hex(stage_cli, .Sha256)?
-    let lib_sha: str = bsqlite_trust_hash_file_hex(stage_lib, .Sha256)?
-    let hdr_sha: str = bsqlite_trust_hash_file_hex(sqlite_h, .Sha256)?
+    let cli_sha: str = hash_file_hex(stage_cli, .Sha256, limit, mut chunk)?
+    let lib_sha: str = hash_file_hex(stage_lib, .Sha256, limit, mut chunk)?
+    let hdr_sha: str = hash_file_hex(sqlite_h, .Sha256, limit, mut chunk)?
     let versions_text: str = bsqlite_trust_format_versions(pin, cli_sha, lib_sha, hdr_sha)
-    bsqlite_trust_write_atomic(stage_versions, versions_text)?
+    write_regular_atomic(stage_versions, versions_text)?
 
-    let dst_cli: str = std.path.join(oracle_dir, "sqlite3")
-    let dst_lib: str = std.path.join(oracle_dir, "libsqlite3.a")
-    let dst_amalg: str = std.path.join(src_dir, pin.amalgamation)
-    bsqlite_trust_check_replaceable_file(versions_path)?
-    bsqlite_trust_check_replaceable_file(dst_lib)?
-    bsqlite_trust_check_replaceable_file(dst_cli)?
+    require_regular_or_absent(versions_path)?
+    require_regular_or_absent(dst_lib)?
+    require_regular_or_absent(dst_cli)?
 
     // Clear any prior VERSIONS.txt before moving outputs, then publish the new one last.
-    bsqlite_trust_check_signal(watch)?
+    check_signal(watch)?
     bsqlite_trust_remove_if_present(versions_path)?
     std.sys.Fs.remove_tree(dst_amalg) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot remove $dst_amalg: $kind" },
