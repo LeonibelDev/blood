@@ -1815,6 +1815,80 @@ static int run_text_color_probe_tests(void) {
     return 0;
 }
 
+#include "a11y_announce.h"
+
+static int run_a11y_announce_tests(void) {
+    BloodAndroidAnnouncements q = { 0 };
+    const uint8_t hi[] = "Hi";
+    CHECK(!blood_android_announce_push(NULL, hi, 2u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 0u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 4u, true));
+    CHECK(!blood_android_announce_push(&q, hi, 0u, true));
+    CHECK(!blood_android_announce_push(&q, hi, UINT64_MAX, true));
+    CHECK(!blood_android_announce_push(&q, hi, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, true));
+    CHECK(q.len == 0u && q.count == 0u && q.buf == NULL);
+
+    // Reject ill-formed RFC 3629 UTF-8 (stray, overlong, surrogate, > U+10FFFF, truncated).
+    const struct { const uint8_t *bytes; size_t len; } bad[] = {
+        { (const uint8_t *)"\x80", 1u },
+        { (const uint8_t *)"\xC0\xAF", 2u },
+        { (const uint8_t *)"\xC1\xBF", 2u },
+        { (const uint8_t *)"\xE0\x9F\xBF", 3u },
+        { (const uint8_t *)"\xED\xA0\x80", 3u },
+        { (const uint8_t *)"\xED\xBF\xBF", 3u },
+        { (const uint8_t *)"\xF0\x8F\xBF\xBF", 4u },
+        { (const uint8_t *)"\xF4\x90\x80\x80", 4u },
+        { (const uint8_t *)"\xF5\x80\x80\x80", 4u },
+        { (const uint8_t *)"\xC2", 1u },
+        { (const uint8_t *)"\xE2\x82", 2u },
+        { (const uint8_t *)"\xF0\x9F\x98", 3u },
+        { (const uint8_t *)"ok\xFF", 3u },
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(!blood_android_announce_push(&q, bad[i].bytes, bad[i].len, true));
+    }
+    CHECK(q.len == 0u && q.count == 0u);
+
+    // Preserve raw UTF-8 (2/3/4-byte scalars, U+10FFFF, embedded NUL) in FIFO wire order.
+    const uint8_t multi[] = "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF";
+    const uint8_t with_nul[] = { 'a', 0x00u, 'b' };
+    CHECK(blood_android_announce_push(&q, multi, sizeof(multi) - 1u, true));
+    CHECK(blood_android_announce_push(&q, with_nul, sizeof(with_nul), false));
+    CHECK(q.count == 2u);
+    CHECK(q.payload_bytes == (sizeof(multi) - 1u) + sizeof(with_nul));
+    CHECK(q.len == 2u * BLOOD_ANDROID_ANNOUNCE_HEADER_BYTES + q.payload_bytes);
+    CHECK(q.buf[0] == 1u && q.buf[1] == 13u && q.buf[2] == 0u && q.buf[3] == 0u && q.buf[4] == 0u);
+    CHECK(memcmp(q.buf + 5u, multi, 13u) == 0);
+    CHECK(q.buf[18] == 0u && q.buf[19] == 3u && q.buf[20] == 0u);
+    CHECK(q.buf[21] == 0u && q.buf[22] == 0u);
+    CHECK(memcmp(q.buf + 23u, with_nul, 3u) == 0);
+
+    // Clear resets queue and enforces the per-event count cap without corrupting prior items.
+    blood_android_announce_clear(&q);
+    CHECK(q.len == 0u && q.payload_bytes == 0u && q.count == 0u);
+    for (uint32_t i = 0u; i < BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE; ++i) {
+        CHECK(blood_android_announce_push(&q, hi, 2u, (i & 1u) != 0u));
+    }
+    size_t saved_len = q.len;
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE && q.len == saved_len);
+
+    // Enforce exact total payload byte cap (64 KiB) and verify LE length encoding.
+    blood_android_announce_clear(&q);
+    uint8_t *big = malloc(BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(big != NULL);
+    memset(big, 'x', BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(blood_android_announce_push(&q, big, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES, true));
+    CHECK(q.buf[1] == 0x00u && q.buf[2] == 0x00u && q.buf[3] == 0x01u && q.buf[4] == 0x00u);
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == 1u && q.payload_bytes == BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    free(big);
+
+    blood_android_announce_close(&q);
+    CHECK(q.buf == NULL && q.len == 0u && q.cap == 0u && q.payload_bytes == 0u && q.count == 0u);
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
@@ -1823,6 +1897,7 @@ int main(void) {
     if (run_text_locale_tests() != 0) return 1;
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
     if (run_text_color_probe_tests() != 0) return 1;
+    if (run_a11y_announce_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }
