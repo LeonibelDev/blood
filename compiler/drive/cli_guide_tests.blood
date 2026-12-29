@@ -232,7 +232,7 @@ test "guide: overview card highlights on TTY while keeping plain and JSON output
                 assert mono.contains("│ $line")
             }
         }
-        assert !mono.contains("│ \n")
+        assert !mono.contains("│\n")
         assert mono.contains("│ $GUIDE_HOST_CLI")
         // Prose lines stay outside code fences.
         assert !mono.contains("│   blood load .")
