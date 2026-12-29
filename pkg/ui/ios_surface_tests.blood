@@ -350,6 +350,73 @@ test "EV_RESIZE with keep-touch bit preserves press, drag, and held field tap (#
     }
 }
 
+priv fn stretch_draw(_s: u64, mut v: ui.View<u64>) {
+    let sc_st = v.style(ui.Style { overscroll: .Stretch })
+    v.scroll("list", ui.Box { style: sc_st, w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..20u64 {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(44.0) }) { mut v =>
+                v.text("t", "Row $i", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn stretch_on(mut _s: u64, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
+
+test "resumed scroll cancel before EV_RESIZE releases a stretched overscroll list (#519)" {
+    provide { ui.WindowHost } {
+        let app: u64 = 0
+        let surf = ui.ios.Surface.new<u64>(128, .Light)
+        let list = ui.key("list")
+        let init_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 1_000_000)
+        ui.ios.route_with(mut surf.window, mut app, init_rz, stretch_draw, stretch_on)
+        surf.frame_with(app, 0, stretch_draw)
+
+        // Pull down past the top edge (content-motion +100 pt -> Input.Wheel dy = -100 pt).
+        let down = wire(ui.engine.EV_DOWN, 100.0, 50.0, 2_000_000)
+        ui.ios.route_with(mut surf.window, mut app, down, stretch_draw, stretch_on)
+        let blur = wire(ui.engine.EV_BLUR, 100.0, 50.0, 3_000_000)
+        ui.ios.route_with(mut surf.window, mut app, blur, stretch_draw, stretch_on)
+        let began_mods = ui.engine.WHEEL_PRECISE
+            | (ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT)
+        let pull = ui.engine.HostEvent {
+            kind: ui.engine.EV_SCROLL, mods: began_mods, a: 0, b: 100 * 16, t_ns: 4_000_000,
+        }
+        ui.ios.route_with(mut surf.window, mut app, pull, stretch_draw, stretch_on)
+        surf.frame_with(app, 0, stretch_draw)
+        assert surf.window.eph.stretch_at(list, surf.window.now_ns) > 0.0
+        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
+
+        // A bare resume EV_RESIZE alone leaves the stretched edge held in .Pull.
+        let bare_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 10_000_000)
+        ui.ios.route_with(mut surf.window, mut app, bare_rz, stretch_draw, stretch_on)
+        surf.frame_with(app, 0, stretch_draw)
+        assert surf.window.eph.stretch_at(list, surf.window.now_ns) > 0.0
+        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
+
+        // Delivering the preserved direct-phase CANCELLED before EV_RESIZE releases the stretch.
+        let cancel_mods = ui.engine.WHEEL_PRECISE
+            | (ui.engine.WHEEL_PHASE_CANCELLED << ui.engine.WHEEL_PHASE_SHIFT)
+        let cancel_ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_SCROLL, mods: cancel_mods, a: 0, b: 0, t_ns: 20_000_000,
+        }
+        ui.ios.route_with(mut surf.window, mut app, cancel_ev, stretch_draw, stretch_on)
+        let resume_rz = wire(ui.engine.EV_RESIZE, 390.0, 200.0, 20_000_000)
+        ui.ios.route_with(mut surf.window, mut app, resume_rz, stretch_draw, stretch_on)
+        surf.frame_with(app, 0, stretch_draw)
+        assert surf.window.eph.scroll_busy(surf.window.now_ns)
+
+        for step in 1..60u64 {
+            let t_ns = 20_000_000 + step * 16_000_000
+            let tick = wire(ui.engine.EV_TICK, 390.0, 200.0, t_ns)
+            ui.ios.route_with(mut surf.window, mut app, tick, stretch_draw, stretch_on)
+            surf.frame_with(app, 0, stretch_draw)
+        }
+        assert surf.window.eph.stretch_at(list, surf.window.now_ns) == 0.0
+        assert !surf.window.eph.scroll_busy(surf.window.now_ns)
+    }
+}
+
 test "BloodViewController.m links against iphonesimulator SDK and passes BloodSurface touch-drag, keyboard, and text-mirroring runtime checks (#513, #514, #516)" {
     if std.os.target_os() != 1u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -828,6 +895,14 @@ uint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t 
         [rs layoutSubviews];
     }
     return g_next_requests;
+}
+
+static void assert_scroll_mods(uint32_t mods, uint32_t want_phase, uint32_t want_momentum) {
+    uint32_t wheel_bits = UI_WHEEL_PRECISE | UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK;
+    assert((mods & UI_WHEEL_PRECISE) == UI_WHEEL_PRECISE);
+    assert(((mods & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT) == want_phase);
+    assert(((mods & UI_WHEEL_MOMENTUM_MASK) >> UI_WHEEL_MOMENTUM_SHIFT) == want_momentum);
+    assert((mods & ~wheel_bits) == 0u);
 }
 
 static void sim_user_edit(BloodSurface *s, NSRange range, NSString *rep) {
@@ -1340,7 +1415,7 @@ int main(void) {
         assert(g_evs[2].kind == Scroll);
         assert(g_evs[2].a == fixed(24));
         assert(g_evs[2].b == fixed(-32));
-        assert(g_evs[2].mods == scrollMods(UI_WHEEL_PHASE_BEGAN, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[2].mods, UI_WHEEL_PHASE_BEGAN, UI_WHEEL_PHASE_NONE);
         ft.pt = CGPointMake(140, 152);
         ft.timestamp = 1.032;
         [s3 touchesMoved:fts withEvent:nil];
@@ -1348,14 +1423,14 @@ int main(void) {
         assert(g_evs[3].kind == Scroll);
         assert(g_evs[3].a == fixed(16));
         assert(g_evs[3].b == fixed(-16));
-        assert(g_evs[3].mods == scrollMods(UI_WHEEL_PHASE_CHANGED, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[3].mods, UI_WHEEL_PHASE_CHANGED, UI_WHEEL_PHASE_NONE);
         ft.timestamp = 1.036;
         [s3 touchesEnded:fts withEvent:nil];
         assert(g_ev_count == 5);
         assert(g_evs[4].kind == Scroll);
         assert(g_evs[4].a == 0);
         assert(g_evs[4].b == 0);
-        assert(g_evs[4].mods == scrollMods(UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[4].mods, UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE);
         assert(s3.flingActive);
         assert(!s3.link.isPaused);
 
@@ -1372,14 +1447,14 @@ int main(void) {
             assert(g_ev_count == 1);
             if (ticks == 1) {
                 assert(g_evs[0].kind == Scroll);
-                assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_BEGAN));
+                assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_BEGAN);
                 first_ax = g_evs[0].a;
                 first_ay = g_evs[0].b;
                 assert(first_ax > 0);
                 assert(first_ay < 0);
             } else if (ticks == 10) {
                 assert(g_evs[0].kind == Scroll);
-                assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_CHANGED));
+                assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_CHANGED);
                 tenth_ax = g_evs[0].a;
                 tenth_ay = g_evs[0].b;
             }
@@ -1390,7 +1465,7 @@ int main(void) {
         assert(tenth_ay < 0 && tenth_ay > first_ay);
         assert(!s3.flingActive);
         assert(s3.link.isPaused);
-        assert(last_mods == scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED));
+        assert_scroll_mods(last_mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
 
         // #519: Stale/paused lift, tiny dt, and NaN timestamp/point must not start a fling.
         ft.pt = CGPointMake(100, 200);
@@ -1438,7 +1513,7 @@ int main(void) {
         assert(!s3.flingActive);
         assert(s3.link.isPaused);
         assert(g_ev_count == 1);
-        assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE);
 
         // #519: New touch cancels active fling with matching timestamp for stop-tap absorption.
         ft.pt = CGPointMake(100, 200);
@@ -1459,7 +1534,7 @@ int main(void) {
         assert(s3.link.isPaused);
         assert(g_ev_count == 2);
         assert(g_evs[0].kind == Scroll);
-        assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_CANCELLED));
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_CANCELLED);
         assert(g_evs[1].kind == Down);
         assert(g_evs[0].now == g_evs[1].now);
         // touchesCancelled during direct scroll emits phase=CANCELLED + UI_EV_BLUR.
@@ -1472,8 +1547,47 @@ int main(void) {
         assert(s3.link.isPaused);
         assert(g_ev_count == 2);
         assert(g_evs[0].kind == Scroll);
-        assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
         assert(g_evs[1].kind == UI_EV_BLUR);
+
+        // #519/#6340: Reentrant layout during momentum cancellation flushes after Down,
+        // keeping Cancelled and Down adjacent for stop-tap absorption.
+        ft.pt = CGPointMake(100, 200);
+        ft.timestamp = 25.000;
+        [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 150);
+        ft.timestamp = 25.016;
+        [s3 touchesMoved:fts withEvent:nil];
+        [s3 touchesEnded:fts withEvent:nil];
+        s3.link.targetTimestamp = 25.032;
+        [s3 tick:s3.link];
+        assert(s3.flingActive && s3.flingStarted);
+        g_reenter_surface = s3;
+        g_reenter_sizes[0] = CGSizeMake(390, 780);
+        g_reenter_count = 1;
+        g_reenter_metal_during = 99;
+        g_metal_resizes = 0;
+        g_ev_count = 0;
+        ft.pt = CGPointMake(100, 150);
+        ft.timestamp = 25.040;
+        [s3 touchesBegan:fts withEvent:nil];
+        g_reenter_surface = nil;
+        assert(g_reenter_metal_during == 0);
+        assert(g_metal_resizes == 1);
+        assert(g_metal_w == 390 && g_metal_h == 780);
+        assert(g_ev_count == 3);
+        assert(g_evs[0].kind == Scroll);
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_CANCELLED);
+        assert(g_evs[1].kind == Down);
+        assert(g_evs[0].now == g_evs[1].now);
+        assert(g_evs[2].kind == Resize);
+        assert(g_evs[2].mods == ResizeKeepTouch);
+        assert(g_evs[2].b == fixed(780));
+        assert(!s3.pendingResize);
+        assert(s3.link.isPaused);
+        [s3 touchesEnded:fts withEvent:nil];
+        s3.bounds = CGRectMake(0, 0, 390, 800);
+        [s3 layoutSubviews];
 
         // #519: Suspend cancels fling without dispatching a frame.
         ft.pt = CGPointMake(100, 200);
@@ -1489,10 +1603,42 @@ int main(void) {
         g_ev_count = 0;
         [s3 suspend:nil];
         assert(!s3.flingActive);
+        assert(!s3.pendingScrollCancel);
         assert(s3.link.isPaused);
         assert(g_ev_count == 0);
         [s3 resume:nil];
         [s3 layoutSubviews];
+        assert(g_ev_count == 1);
+        assert(g_evs[0].kind == Resize);
+
+        // #519: Suspend during a direct scroll drag preserves a cancellation and delivers it
+        // before the first resumed Resize without dispatching a frame while suspending.
+        ft.pt = CGPointMake(100, 200);
+        ft.timestamp = 35.000;
+        [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 260);
+        ft.timestamp = 35.016;
+        [s3 touchesMoved:fts withEvent:nil];
+        assert(s3.dragging);
+        g_ev_count = 0;
+        [s3 suspend:nil];
+        assert(!s3.dragging);
+        assert(s3.finger == nil);
+        assert(s3.pendingScrollCancel);
+        assert(s3.link.isPaused);
+        assert(g_ev_count == 0);
+        // A second suspend while already suspended must not drop the pending cancellation.
+        [s3 suspend:nil];
+        assert(s3.pendingScrollCancel);
+        [s3 resume:nil];
+        [s3 layoutSubviews];
+        assert(!s3.pendingScrollCancel);
+        assert(g_ev_count == 2);
+        assert(g_evs[0].kind == Scroll);
+        assert(g_evs[0].a == 0 && g_evs[0].b == 0);
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
+        assert(g_evs[1].kind == Resize && g_evs[1].mods == 0);
+        assert(g_evs[1].b == fixed(800));
 
         // #519: Resize ends an active fling before sending Resize.
         ft.pt = CGPointMake(100, 200);
@@ -1512,9 +1658,37 @@ int main(void) {
         assert(s3.link.isPaused);
         assert(g_ev_count == 2);
         assert(g_evs[0].kind == Scroll);
-        assert(g_evs[0].mods == scrollMods(UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED));
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
         assert(g_evs[1].kind == Resize);
         assert(g_evs[1].b == fixed(760));
+
+        // #6340: A->B->A reentrant layout during fling-ending Scroll(ENDED) drops stale B.
+        ft.pt = CGPointMake(100, 200);
+        ft.timestamp = 45.000;
+        [s3 touchesBegan:fts withEvent:nil];
+        ft.pt = CGPointMake(100, 150);
+        ft.timestamp = 45.016;
+        [s3 touchesMoved:fts withEvent:nil];
+        [s3 touchesEnded:fts withEvent:nil];
+        s3.link.targetTimestamp = 45.032;
+        [s3 tick:s3.link];
+        assert(s3.flingActive && s3.flingStarted);
+        g_reenter_surface = s3;
+        g_reenter_sizes[0] = CGSizeMake(390, 760);
+        g_reenter_count = 1;
+        g_metal_resizes = 0;
+        g_ev_count = 0;
+        s3.bounds = CGRectMake(0, 0, 390, 680);
+        [s3 layoutSubviews];
+        g_reenter_surface = nil;
+        assert(!s3.flingActive);
+        assert(!s3.pendingResize);
+        assert(CGSizeEqualToSize(s3.size, CGSizeMake(390, 760)));
+        assert(g_metal_resizes == 0);
+        assert(g_ev_count == 1);
+        assert(g_evs[0].kind == Scroll);
+        assert_scroll_mods(g_evs[0].mods, UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_ENDED);
+        assert(s3.link.isPaused);
 
         // #6340: Re-entrant resize while _inFlight defers Metal resize and flushes latest size,
         // even when blood_ui_present_frame runs with zero dropped frames (clearing _retry).
@@ -1601,7 +1775,7 @@ int main(void) {
         assert(g_ev_count == 5);
         assert(g_evs[3].kind == Resize && g_evs[3].mods == ResizeKeepTouch);
         assert(g_evs[4].kind == Scroll);
-        assert(g_evs[4].mods == scrollMods(UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE));
+        assert_scroll_mods(g_evs[4].mods, UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_NONE);
 
         // Without an active finger, Resize sends mods == 0.
         g_ev_count = 0;
