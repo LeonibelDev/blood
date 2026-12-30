@@ -10,7 +10,17 @@ Unicode character data and property tables used by `std/unicode.blood`, `std/uni
 `std/url/idna/data.blood`, and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
 Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)
 (copied into each packaged tool release archive).
-This notice also covers the normalization tables in `std/text/norm_data.blood`.
+This notice also covers the normalization tables in `std/text/norm_data.blood` and the currency
+names, symbols, and territory assignments in `pkg/currency/data.blood` (Unicode CLDR 49).
+
+## ISO 4217 currency lists — ODC PDDL 1.0
+
+The ISO 4217 alphabetic codes, numeric codes, and minor units in `pkg/currency/data.blood` come from
+the ISO 4217 currency lists published by SIX Group as the ISO 4217 maintenance agency. The selection
+and formatting used to cross-check them are from `datasets/currency-codes` (Open Data Commons
+Public Domain Dedication and License v1.0; no license was found for the underlying ISO 4217 lists).
+
+- Source: <https://github.com/datasets/currency-codes>
 
 ## notcurses — Apache License 2.0
 
