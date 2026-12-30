@@ -1197,3 +1197,10 @@ test "long row crossing WIN_BYTES past WIN_OVERLAP matches exact output on mmap 
         }
     }
 }
+
+test "use_par_mmap skips windowed parallel mmap on macOS only" {
+    assert !use_par_mmap(.MacOs)
+    assert use_par_mmap(.Linux)
+    assert use_par_mmap(.Windows)
+    assert use_par_mmap(.Wasm)
+}

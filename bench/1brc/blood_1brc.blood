@@ -5,8 +5,11 @@
 ///    `std.os.mmap_ro_fd_at` (`std.ReadMap`, zero `unsafe`), advised `AccessAdvice.Sequential`,
 ///    and claimed with an atomic work-stealing counter across `std.tasks.PoolTasks` scoped
 ///    `fork` workers. Single-threaded runs (or files at most one window) map the whole file once.
-///    If the window mapping probe is refused (for example on Windows/WASM, whose offset helpers
-///    return `ENOSYS`), scanning falls back to positioned reads over reusable `1 MiB` segments.
+///    On macOS, multi-worker scans past one window go straight to positioned reads (`scan_fd`)
+///    over reusable `1 MiB` segments to avoid concurrent `mmap`/`munmap` VM-map lock contention
+///    and cross-core TLB shootdowns. On other targets, if the window mapping probe is refused
+///    (for example on Windows/WASM, whose offset helpers return `ENOSYS`), scanning falls back
+///    to the same positioned-read path.
 /// 2. Each window is split into `32 MiB` scan chunks; rows are scanned by eight interleaved
 ///    cursors in `std.simd` 32-byte lanes (`u8x32` `';'` compare, masked 32-byte keys, `u32x8`
 ///    temperature parse and validation) into a 64-byte-aligned `32,768`-slot fast table
@@ -1294,6 +1297,12 @@ priv fn try_scan_mmap(fd: std.os.BorrowedFd, file_len: u64) -> Option<WorkerTabl
     .Some(cold.wt)
 }
 
+/// Parallel 32 MiB `mmap`/`munmap` windows serialize on macOS's shared VM-map lock and trigger
+/// cross-core TLB shootdowns, so multi-worker macOS scans use positioned reads (`scan_fd`).
+priv fn use_par_mmap(os: std.os.Os) -> bool {
+    !(os is .MacOs)
+}
+
 priv fn scan_file(path: str) -> Vec<WorkerTable> needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
     let opened: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { _err => fail IoFail.Failed }
     let raw: i32 = std.os.into_raw(move opened)
@@ -1309,7 +1318,7 @@ priv fn scan_file(path: str) -> Vec<WorkerTable> needs { std.os.Libc, std.tasks.
                 outs.push(move wt)
                 return outs
             }
-        } else if try_scan_mmap_par(fd.borrow(), meta.len)? is .Some(outs) {
+        } else if use_par_mmap(std.os.target()) && try_scan_mmap_par(fd.borrow(), meta.len)? is .Some(outs) {
             return outs
         }
     }
